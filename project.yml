@@ -1,0 +1,75 @@
+name: WeightLog
+options:
+  bundleIdPrefix: dev.miniapps
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    DEVELOPMENT_TEAM: ""
+targets:
+  WeightLog:
+    type: application
+    platform: iOS
+    sources: [WeightLog]
+    info:
+      path: WeightLog/Resources/Info.plist
+      properties:
+        CFBundleDisplayName: Weight Log
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        ITSAppUsesNonExemptEncryption: false
+        # Keep these two strings identical to appPermissions.privacy in Tools/update-source.sh.
+        NSHealthShareUsageDescription: Weight Log reads your latest weight from Apple Health to prefill the slider.
+        NSHealthUpdateUsageDescription: Weight Log saves the weights you log to Apple Health.
+    entitlements:
+      path: WeightLog/Resources/WeightLog.entitlements
+      properties:
+        com.apple.developer.healthkit: true
+        com.apple.developer.healthkit.access: []
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.miniapps.weightlog
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_STYLE: Automatic
+        GENERATE_INFOPLIST_FILE: NO
+  WeightLogTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [WeightLogTests]
+    dependencies:
+      - target: WeightLog
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: dev.miniapps.weightlog.tests
+  WeightLogUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [WeightLogUITests]
+    dependencies:
+      - target: WeightLog
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: dev.miniapps.weightlog.uitests
+schemes:
+  WeightLog:
+    build:
+      targets:
+        WeightLog: all
+    test:
+      targets: [WeightLogTests]
+  # Walks through the app in the simulator and saves a screenshot of each step.
+  WeightLogWalkthrough:
+    build:
+      targets:
+        WeightLog: all
+        WeightLogUITests: [test]
+    test:
+      targets: [WeightLogUITests]

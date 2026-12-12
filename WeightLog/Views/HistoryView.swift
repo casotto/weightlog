@@ -1,0 +1,125 @@
+import SwiftData
+import SwiftUI
+
+struct HistoryView: View {
+    let unit: WeightUnit
+
+    @Environment(\.modelContext) private var context
+    @Environment(\.dismiss) private var dismiss
+    @Environment(HealthKitBridge.self) private var health
+
+    @Query(filter: #Predicate<WeightEntry> { $0.deletedAt == nil },
+           sort: \WeightEntry.date, order: .reverse)
+    private var entries: [WeightEntry]
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(entries) { entry in
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text("\(unit.format(kg: entry.kg)) \(unit.label)").font(.headline).monospacedDigit()
+                            Text(entry.date.formatted(date: .abbreviated, time: .shortened))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if entry.inHealth {
+                            Image(systemName: "heart.fill").foregroundStyle(.pink)
+                                .accessibilityLabel("Saved to Apple Health")
+                        }
+                    }
+                }
+                .onDelete(perform: delete)
+            }
+            .overlay {
+                if entries.isEmpty {
+                    ContentUnavailableView("No weights yet", systemImage: "scalemass")
+                }
+            }
+            .navigationTitle("History")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+            }
+        }
+    }
+
+    private func delete(at offsets: IndexSet) {
+        let targets = offsets.map { entries[$0] }
+        for entry in targets {
+            // Tombstone, not a hard delete, so a later server sync can carry the removal.
+            entry.deletedAt = .now
+            entry.updatedAt = .now
+            let id = entry.id
+            Task { await health.delete(id: id) }
+        }
+        try? context.save()
+    }
+}
+
+struct SettingsView: View {
+    let unit: WeightUnit
+    @Binding var heightCm: Double
+    @Binding var goalKg: Double
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(HealthKitBridge.self) private var health
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Profile") {
+                    LabeledContent("Height (cm)") {
+                        TextField("Not set", value: optional($heightCm), format: .number.precision(.fractionLength(0)))
+                            .keyboardType(.numberPad)
+                            .multilineTextAlignment(.trailing)
+                    }
+                    LabeledContent("Goal weight (\(unit.label))") {
+                        TextField("Not set", value: optional(goalBinding), format: .number.precision(.fractionLength(0...1)))
+                            .keyboardType(.decimalPad)
+                            .multilineTextAlignment(.trailing)
+                    }
+                }
+                Section("Apple Health") {
+                    LabeledContent("Status", value: statusText)
+                    if health.status == .notDetermined {
+                        Button("Connect Apple Health") { Task { await health.requestAuthorization() } }
+                    }
+                    if let error = health.lastError {
+                        Text(error).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .navigationTitle("Settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+            }
+        }
+    }
+
+    /// Shows an empty field with a placeholder instead of "0" when the value is unset.
+    private func optional(_ binding: Binding<Double>) -> Binding<Double?> {
+        Binding(
+            get: { binding.wrappedValue > 0 ? binding.wrappedValue : nil },
+            set: { binding.wrappedValue = max($0 ?? 0, 0) }
+        )
+    }
+
+    private var goalBinding: Binding<Double> {
+        Binding(
+            get: { (unit.fromKg(goalKg) * 10).rounded() / 10 },
+            set: { goalKg = unit.toKg($0) }
+        )
+    }
+
+    private var statusText: String {
+        switch health.status {
+        case .authorized: "Connected"
+        case .notDetermined: "Not connected"
+        case .denied: "Access denied"
+        case .entitlementMissing: "Not in signing profile"
+        case .unavailable: "Unavailable"
+        }
+    }
+}

@@ -1,0 +1,32 @@
+import SwiftData
+import SwiftUI
+
+@main
+struct WeightLogApp: App {
+    @State private var health = HealthKitBridge()
+    private let container: ModelContainer
+
+    init() {
+        // UI tests pass -uiTestReset to start from an empty, throwaway store.
+        let reset = ProcessInfo.processInfo.arguments.contains("-uiTestReset")
+        if reset, let domain = Bundle.main.bundleIdentifier {
+            UserDefaults.standard.removePersistentDomain(forName: domain)
+        }
+        do {
+            container = try ModelContainer(
+                for: WeightEntry.self,
+                configurations: ModelConfiguration(isStoredInMemoryOnly: reset)
+            )
+        } catch {
+            fatalError("Could not open the weight store: \(error)")
+        }
+    }
+
+    var body: some Scene {
+        WindowGroup {
+            WeightLogView()
+                .environment(health)
+        }
+        .modelContainer(container)
+    }
+}
