@@ -1,0 +1,50 @@
+{
+  "name": "Mini Apps",
+  "identifier": "dev.miniapps.weightlog.source",
+  "sourceURL": "https://raw.githubusercontent.com/casotto/weightlog/main/altstore-source.json",
+  "subtitle": "Personal health mini apps",
+  "description": "Personal mini apps that sync with Apple Health.",
+  "website": "https://github.com/casotto/weightlog",
+  "tintColor": "E8588A",
+  "apps": [
+    {
+      "name": "Weight Log",
+      "bundleIdentifier": "dev.miniapps.weightlog",
+      "developerName": "Mini Apps",
+      "subtitle": "Log your weight to Apple Health",
+      "localizedDescription": "Log your weight with a ruler slider and save it to Apple Health.",
+      "tintColor": "E8588A",
+      "category": "healthcare-fitness",
+      "screenshotURLs": [],
+      "versions": [
+        {
+          "version": "0.1.0",
+          "buildVersion": "2",
+          "date": "2026-12-12",
+          "localizedDescription": "Weight Log 0.1.0",
+          "downloadURL": "https://github.com/casotto/weightlog/releases/download/v0.1.0/WeightLog-unsigned-v0.1.0.ipa",
+          "size": 167274,
+          "minOSVersion": "17.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [
+          "com.apple.developer.healthkit",
+          "com.apple.developer.healthkit.access"
+        ],
+        "privacy": {
+          "NSHealthShareUsageDescription": "Weight Log reads your latest weight from Apple Health to prefill the slider.",
+          "NSHealthUpdateUsageDescription": "Weight Log saves the weights you log to Apple Health."
+        }
+      },
+      "version": "0.1.0",
+      "buildVersion": "2",
+      "versionDate": "2026-12-12",
+      "versionDescription": "Weight Log 0.1.0",
+      "downloadURL": "https://github.com/casotto/weightlog/releases/download/v0.1.0/WeightLog-unsigned-v0.1.0.ipa",
+      "size": 167274,
+      "minOSVersion": "17.0"
+    }
+  ],
+  "news": []
+}
