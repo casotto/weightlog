@@ -103,7 +103,10 @@ final class HealthKitBridge {
     /// A sideloaded build is re-signed with someone else's certificate. If that
     /// profile lacks HealthKit, every Health call fails, so check the embedded
     /// profile up front. With no profile (simulator) assume the entitlement is there.
-    static var hasHealthKitEntitlement: Bool { SigningInfo.current.healthKit ?? true }
+    static var hasHealthKitEntitlement: Bool {
+        let info = SigningInfo.current
+        return info.signatureHealthKit ?? info.healthKit ?? true
+    }
 }
 
 /// What the app was actually signed as, read from the embedded provisioning profile.
@@ -114,9 +117,17 @@ struct SigningInfo {
     var profileAppID: String?
     var healthKit: Bool?
     var expires: Date?
+    /// From the entitlements embedded in the app's own code signature. This is what
+    /// iOS enforces; the profile only says what the certificate is allowed to grant.
+    var signatureAppID: String?
+    var signatureHealthKit: Bool?
 
     static let current: SigningInfo = {
         var info = SigningInfo()
+        if let signed = signatureEntitlements() {
+            info.signatureAppID = signed["application-identifier"] as? String
+            info.signatureHealthKit = (signed["com.apple.developer.healthkit"] as? Bool) == true
+        }
         guard let url = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
               let data = try? Data(contentsOf: url),
               let start = data.range(of: Data("<?xml".utf8)),
@@ -131,4 +142,26 @@ struct SigningInfo {
         info.healthKit = (entitlements["com.apple.developer.healthkit"] as? Bool) == true
         return info
     }()
+
+    /// The signature stores its entitlements as an XML plist inside the executable.
+    /// Scan for plists from the end of the file and take the first one that looks
+    /// like entitlements.
+    private static func signatureEntitlements() -> [String: Any]? {
+        guard let url = Bundle.main.executableURL,
+              let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
+        let open = Data("<?xml".utf8), close = Data("</plist>".utf8)
+        var upper = data.endIndex
+        while let end = data.range(of: close, options: .backwards, in: data.startIndex..<upper) {
+            guard let start = data.range(of: open, options: .backwards, in: data.startIndex..<end.lowerBound)
+            else { return nil }
+            if end.upperBound - start.lowerBound < 65_536,
+               let plist = try? PropertyListSerialization.propertyList(
+                   from: data.subdata(in: start.lowerBound..<end.upperBound), format: nil) as? [String: Any],
+               plist.keys.contains(where: { $0 == "application-identifier" || $0.hasPrefix("com.apple.") }) {
+                return plist
+            }
+            upper = start.lowerBound
+        }
+        return nil
+    }
 }

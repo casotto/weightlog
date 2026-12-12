@@ -56,6 +56,20 @@ final class WalkthroughTests: XCTestCase {
         pause(1)
     }
 
+    /// Connecting from the Settings sheet must bring up the iOS Health prompt too.
+    func testConnectFromSettings() {
+        XCTAssertTrue(app.buttons["Log Weight"].waitForExistence(timeout: 20))
+        app.buttons["Settings"].tap()
+        let connect = app.buttons["Connect Apple Health"]
+        XCTAssertTrue(connect.waitForExistence(timeout: 5))
+        connect.tap()
+        let prompt = app.descendants(matching: .any).matching(NSPredicate(
+            format: "label BEGINSWITH[c] 'Select All' OR label BEGINSWITH[c] 'Turn On All'")).firstMatch
+        let appeared = prompt.waitForExistence(timeout: 12)
+        shot("connect-from-settings")
+        XCTAssertTrue(appeared, "Health prompt did not appear from Settings (on a cold simulator, wait a few minutes and retry)")
+    }
+
     private func type(_ text: String, into field: XCUIElement) {
         field.tap()
         field.typeText(text)

@@ -95,6 +95,8 @@ struct SettingsView: View {
                     LabeledContent("Profile", value: info.profileName ?? "None")
                     LabeledContent("Profile app ID", value: info.profileAppID ?? "None")
                     LabeledContent("Health in profile", value: info.healthKit.map { $0 ? "Yes" : "No" } ?? "Unknown")
+                    LabeledContent("Signed app ID", value: info.signatureAppID ?? "None")
+                    LabeledContent("Health in signature", value: info.signatureHealthKit.map { $0 ? "Yes" : "No" } ?? "Unknown")
                     LabeledContent("Expires", value: info.expires?.formatted(date: .abbreviated, time: .omitted) ?? "Unknown")
                 }
                 .font(.footnote)
