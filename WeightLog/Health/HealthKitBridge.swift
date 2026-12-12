@@ -103,15 +103,32 @@ final class HealthKitBridge {
     /// A sideloaded build is re-signed with someone else's certificate. If that
     /// profile lacks HealthKit, every Health call fails, so check the embedded
     /// profile up front. With no profile (simulator) assume the entitlement is there.
-    static let hasHealthKitEntitlement: Bool = {
+    static var hasHealthKitEntitlement: Bool { SigningInfo.current.healthKit ?? true }
+}
+
+/// What the app was actually signed as, read from the embedded provisioning profile.
+/// Sideloaders can change the bundle ID and capabilities, so this is shown in Settings.
+struct SigningInfo {
+    var bundleID = Bundle.main.bundleIdentifier ?? "?"
+    var profileName: String?
+    var profileAppID: String?
+    var healthKit: Bool?
+    var expires: Date?
+
+    static let current: SigningInfo = {
+        var info = SigningInfo()
         guard let url = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
-              let data = try? Data(contentsOf: url) else { return true }
-        guard let start = data.range(of: Data("<?xml".utf8)),
-              let end = data.range(of: Data("</plist>".utf8), in: start.lowerBound..<data.endIndex)
-        else { return true }
-        let plistData = data.subdata(in: start.lowerBound..<end.upperBound)
-        guard let plist = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any],
-              let entitlements = plist["Entitlements"] as? [String: Any] else { return true }
-        return (entitlements["com.apple.developer.healthkit"] as? Bool) == true
+              let data = try? Data(contentsOf: url),
+              let start = data.range(of: Data("<?xml".utf8)),
+              let end = data.range(of: Data("</plist>".utf8), in: start.lowerBound..<data.endIndex),
+              let plist = try? PropertyListSerialization.propertyList(
+                  from: data.subdata(in: start.lowerBound..<end.upperBound), format: nil) as? [String: Any]
+        else { return info }
+        info.profileName = plist["Name"] as? String
+        info.expires = plist["ExpirationDate"] as? Date
+        let entitlements = plist["Entitlements"] as? [String: Any] ?? [:]
+        info.profileAppID = entitlements["application-identifier"] as? String
+        info.healthKit = (entitlements["com.apple.developer.healthkit"] as? Bool) == true
+        return info
     }()
 }

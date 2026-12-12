@@ -82,13 +82,22 @@ struct SettingsView: View {
                 }
                 Section("Apple Health") {
                     LabeledContent("Status", value: statusText)
-                    if health.status == .notDetermined {
+                    if health.status == .notDetermined || health.status == .denied {
                         Button("Connect Apple Health") { Task { await health.requestAuthorization() } }
                     }
                     if let error = health.lastError {
                         Text(error).font(.caption).foregroundStyle(.secondary)
                     }
                 }
+                Section("Signing") {
+                    let info = SigningInfo.current
+                    LabeledContent("Bundle ID", value: info.bundleID)
+                    LabeledContent("Profile", value: info.profileName ?? "None")
+                    LabeledContent("Profile app ID", value: info.profileAppID ?? "None")
+                    LabeledContent("Health in profile", value: info.healthKit.map { $0 ? "Yes" : "No" } ?? "Unknown")
+                    LabeledContent("Expires", value: info.expires?.formatted(date: .abbreviated, time: .omitted) ?? "Unknown")
+                }
+                .font(.footnote)
             }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
