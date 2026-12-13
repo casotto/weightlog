@@ -20,6 +20,15 @@
       "screenshotURLs": [],
       "versions": [
         {
+          "version": "0.2.0",
+          "buildVersion": "15",
+          "date": "2026-12-13",
+          "localizedDescription": "Weight Log 0.2.0",
+          "downloadURL": "https://github.com/casotto/weightlog/releases/download/v0.2.0/WeightLog-unsigned-v0.2.0.ipa",
+          "size": 701797,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.1.3",
           "buildVersion": "12",
           "date": "2026-12-13",
@@ -63,15 +72,15 @@
         ],
         "privacy": {
           "NSHealthShareUsageDescription": "Weight Log reads your latest weight from Apple Health to prefill the slider.",
-          "NSHealthUpdateUsageDescription": "Weight Log saves the weights you log to Apple Health."
+          "NSHealthUpdateUsageDescription": "Weight Log saves the weights and body measurements you log to Apple Health."
         }
       },
-      "version": "0.1.3",
-      "buildVersion": "12",
+      "version": "0.2.0",
+      "buildVersion": "15",
       "versionDate": "2026-12-13",
-      "versionDescription": "Weight Log 0.1.3",
-      "downloadURL": "https://github.com/casotto/weightlog/releases/download/v0.1.3/WeightLog-unsigned-v0.1.3.ipa",
-      "size": 469858,
+      "versionDescription": "Weight Log 0.2.0",
+      "downloadURL": "https://github.com/casotto/weightlog/releases/download/v0.2.0/WeightLog-unsigned-v0.2.0.ipa",
+      "size": 701797,
       "minOSVersion": "17.0"
     }
   ],
