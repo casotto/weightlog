@@ -20,6 +20,15 @@
       "screenshotURLs": [],
       "versions": [
         {
+          "version": "0.1.3",
+          "buildVersion": "12",
+          "date": "2026-12-13",
+          "localizedDescription": "Weight Log 0.1.3",
+          "downloadURL": "https://github.com/casotto/weightlog/releases/download/v0.1.3/WeightLog-unsigned-v0.1.3.ipa",
+          "size": 469858,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.1.2",
           "buildVersion": "7",
           "date": "2026-12-12",
@@ -57,12 +66,12 @@
           "NSHealthUpdateUsageDescription": "Weight Log saves the weights you log to Apple Health."
         }
       },
-      "version": "0.1.2",
-      "buildVersion": "7",
-      "versionDate": "2026-12-12",
-      "versionDescription": "Weight Log 0.1.2",
-      "downloadURL": "https://github.com/casotto/weightlog/releases/download/v0.1.2/WeightLog-unsigned-v0.1.2.ipa",
-      "size": 406128,
+      "version": "0.1.3",
+      "buildVersion": "12",
+      "versionDate": "2026-12-13",
+      "versionDescription": "Weight Log 0.1.3",
+      "downloadURL": "https://github.com/casotto/weightlog/releases/download/v0.1.3/WeightLog-unsigned-v0.1.3.ipa",
+      "size": 469858,
       "minOSVersion": "17.0"
     }
   ],
