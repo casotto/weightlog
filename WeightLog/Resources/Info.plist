@@ -25,7 +25,7 @@
 	<key>NSHealthShareUsageDescription</key>
 	<string>Weight Log reads your latest weight from Apple Health to prefill the slider.</string>
 	<key>NSHealthUpdateUsageDescription</key>
-	<string>Weight Log saves the weights you log to Apple Health.</string>
+	<string>Weight Log saves the weights and body measurements you log to Apple Health.</string>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations</key>

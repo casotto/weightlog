@@ -56,6 +56,92 @@ final class WalkthroughTests: XCTestCase {
         pause(1)
     }
 
+    /// The weekly check-in: one value per page, Not read and Skip, summary, save, then a
+    /// second check-in that starts from the first one's values (ghost marker and deltas).
+    func testCheckIn() {
+        XCTAssertTrue(app.buttons["Log Weight"].waitForExistence(timeout: 20))
+        app.buttons["Settings"].tap()
+        XCTAssertTrue(app.textFields["heightField"].waitForExistence(timeout: 5))
+        type("183", into: app.textFields["heightField"])
+        app.buttons["Done"].tap()
+
+        // A daily weight, then move the ruler: ghost marker and delta chip.
+        app.buttons["Log Weight"].tap()
+        allowHealthIfAsked()
+        drag(app.otherElements["ruler"], by: 0.25)
+        shot("daily-ghost")
+        let ruler = app.otherElements["checkInRuler"]
+
+        app.buttons["checkInCard"].tap()
+        let next = app.buttons["checkInNext"]
+        XCTAssertTrue(next.waitForExistence(timeout: 5))
+        shot("checkin-time")
+        next.tap()                                   // time
+        shot("checkin-weight")
+        drag(ruler, by: 0.2)
+        next.tap()                                   // weight
+        shot("checkin-fat-start")
+        drag(ruler, by: -0.1)
+        shot("checkin-fat")
+        next.tap()                                   // fat
+        shot("checkin-muscle")
+        next.tap()                                   // muscle
+        shot("checkin-visceral")
+        app.buttons["checkInNotRead"].tap()          // visceral: dashes on the display
+        app.buttons["checkInSkip"].tap()             // resting metabolism
+        for page in ["neck", "waist", "hips", "biceps-r", "biceps-l"] {
+            if page == "waist" { shot("checkin-waist") }
+            if page == "biceps-l" { shot("checkin-biceps-l") }
+            next.tap()
+        }
+        let save = app.buttons["checkInSave"]
+        XCTAssertTrue(save.waitForExistence(timeout: 5))
+        shot("checkin-summary")
+        app.swipeUp()
+        shot("checkin-summary-bottom")
+        save.tap()
+        pause(2)
+        shot("after-save")
+        allowHealthIfAsked()
+        XCTAssertTrue(app.buttons["checkInCard"].waitForExistence(timeout: 5))
+        pause(1)
+        shot("checkin-card-done")
+        app.buttons["Settings"].tap()
+        pause(1)
+        app.swipeUp()
+        shot("settings-after-checkin")
+        app.buttons["Done"].tap()
+
+        // Second check-in: every ruler starts on the last value; move the waist down.
+        app.buttons["checkInCard"].tap()
+        XCTAssertTrue(next.waitForExistence(timeout: 5))
+        app.buttons["group-Tape"].tap()
+        next.tap()                                   // neck, unchanged
+        drag(ruler, by: 0.15)   // waist down
+        shot("checkin2-waist")
+        app.buttons["Close"].tap()
+        let keep = app.buttons["Keep draft"]
+        XCTAssertTrue(keep.waitForExistence(timeout: 3))
+        shot("checkin2-leave")
+        keep.tap()
+        pause(1)
+        shot("checkin2-draft-card")
+
+        app.buttons["History"].tap()
+        app.buttons["Weekly"].tap()
+        pause(1)
+        shot("history-weekly")
+        app.buttons["Done"].tap()
+    }
+
+    /// Drags the ruler by a fraction of its width; positive moves the value down.
+    private func drag(_ ruler: XCUIElement, by fraction: CGFloat) {
+        XCTAssertTrue(ruler.waitForExistence(timeout: 5))
+        let from = ruler.coordinate(withNormalizedOffset: CGVector(dx: 0.5 - fraction / 2, dy: 0.3))
+        let to = ruler.coordinate(withNormalizedOffset: CGVector(dx: 0.5 + fraction / 2, dy: 0.3))
+        from.press(forDuration: 0.1, thenDragTo: to, withVelocity: .slow, thenHoldForDuration: 0.6)
+    }
+
     /// Connecting from the Settings sheet must bring up the iOS Health prompt too.
     func testConnectFromSettings() {
         XCTAssertTrue(app.buttons["Log Weight"].waitForExistence(timeout: 20))
@@ -104,14 +190,20 @@ final class WalkthroughTests: XCTestCase {
         app.buttons["Pair"].tap()
         XCTAssertTrue(app.buttons["Sync now"].waitForExistence(timeout: 15), "pairing failed")
         let summary = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Sent '")).firstMatch
-        XCTAssertTrue(summary.waitForExistence(timeout: 15), "first sync did not finish")
-        XCTAssertTrue(summary.label.contains("received 3"), summary.label)
+        let synced = summary.waitForExistence(timeout: 15)
+        shot("sync-after-pair")
+        XCTAssertTrue(synced, "first sync did not finish")
+        XCTAssertTrue(summary.label.contains("received 4"), summary.label)   // 3 weights + 1 check-in
         shot("sync-paired")
         app.buttons["Done"].tap()
 
         app.buttons["History"].tap()
         XCTAssertTrue(app.staticTexts["99.3 kg"].waitForExistence(timeout: 5), "seeded history did not arrive")
         shot("sync-history")
+        app.buttons["Weekly"].tap()
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Waist 100.0'")).firstMatch
+            .waitForExistence(timeout: 5), "seeded check-in did not arrive")
+        shot("sync-history-weekly")
         app.buttons["Done"].tap()
 
         app.buttons["Log Weight"].tap()

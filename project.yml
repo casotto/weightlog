@@ -26,7 +26,7 @@ targets:
         ITSAppUsesNonExemptEncryption: false
         # Keep these two strings identical to appPermissions.privacy in Tools/update-source.sh.
         NSHealthShareUsageDescription: Weight Log reads your latest weight from Apple Health to prefill the slider.
-        NSHealthUpdateUsageDescription: Weight Log saves the weights you log to Apple Health.
+        NSHealthUpdateUsageDescription: Weight Log saves the weights and body measurements you log to Apple Health.
     entitlements:
       path: WeightLog/Resources/WeightLog.entitlements
       properties:

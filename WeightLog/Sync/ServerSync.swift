@@ -89,7 +89,10 @@ final class ServerSync {
         do {
             let all = try context.fetch(FetchDescriptor<WeightEntry>())
             let pending = all.filter(\.needsPush)
-            let body: [String: Any] = ["since": cursor, "changes": pending.map(Wire.encode)]
+            let allCheckIns = try context.fetch(FetchDescriptor<CheckIn>())
+            let pendingCheckIns = allCheckIns.filter(\.needsPush)
+            let body: [String: Any] = ["since": cursor, "changes": pending.map(Wire.encode),
+                                       "checkins": pendingCheckIns.map(Wire.encode)]
             let (data, status) = try await request("/api/sync", body: body, token: token)
             if status == 401 {
                 state = .failed("The server no longer accepts this phone. Pair again.")
@@ -100,6 +103,8 @@ final class ServerSync {
             let reply = try JSONDecoder().decode(Wire.Reply.self, from: data)
 
             for entry in pending { entry.syncedAt = entry.updatedAt }
+            for checkIn in pendingCheckIns { checkIn.syncedAt = checkIn.updatedAt }
+            let pulledCheckIns = Self.apply(reply.checkins ?? [], to: allCheckIns, context: context)
             var byID = Dictionary(all.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
             var pulled = 0
             for change in reply.changes {
@@ -132,13 +137,69 @@ final class ServerSync {
             lastSync = .now
             UserDefaults.standard.set(lastSync, forKey: Keys.lastSync)
 
+            // The server exchange is done: say so before Apple Health, which can be slow.
+            let counts = "Sent \(pending.count + pendingCheckIns.count), received \(pulled + pulledCheckIns)"
+            lastSummary = counts
+            state = .idle
             let written = await reconcileHealth(entries: Array(byID.values), health: health)
             try? context.save()
-            lastSummary = "Sent \(pending.count), received \(pulled), Health \(written)"
-            state = .idle
+            await reconcileCheckIns(context: context, health: health)
+            lastSummary = "\(counts), Health \(written)"
         } catch {
             state = .failed(Self.describe(error))
         }
+    }
+
+    /// Merges check-ins from the server: the newer `updatedAt` wins for the whole check-in.
+    private static func apply(_ changes: [Wire.CheckIn], to local: [CheckIn], context: ModelContext) -> Int {
+        var byID = Dictionary(local.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        var pulled = 0
+        for change in changes {
+            guard let id = UUID(uuidString: change.id), let taken = Wire.date(change.takenAt),
+                  let updated = Wire.date(change.updatedAt) else { continue }
+            let deleted = change.deletedAt.flatMap(Wire.date)
+            if let mine = byID[id] {
+                guard updated > mine.updatedAt.addingTimeInterval(0.001) else { continue }
+                mine.takenAt = taken
+                mine.body = change.body
+                mine.deletedAt = deleted
+                mine.updatedAt = updated
+                mine.syncedAt = updated
+            } else {
+                let c = CheckIn(id: id, takenAt: taken, body: change.body)
+                c.updatedAt = updated
+                c.deletedAt = deleted
+                c.syncedAt = updated
+                context.insert(c)
+                byID[id] = c
+            }
+            pulled += 1
+        }
+        return pulled
+    }
+
+    /// Makes Apple Health match the check-ins. Runs after every sync and after a local save,
+    /// paired or not. Never prompts: a check-in Health did not take is retried next time.
+    func reconcileCheckIns(context: ModelContext, health: HealthKitBridge) async {
+        guard let all = try? context.fetch(FetchDescriptor<CheckIn>()),
+              all.contains(where: { c in
+                  c.deletedAt == nil ? c.healthVersion != Wire.version(c.updatedAt) : c.healthVersion != nil
+              }),
+              await health.canWriteCheckIns() else { return }
+        for c in all {
+            let version = Wire.version(c.updatedAt)
+            if c.deletedAt != nil {
+                if c.healthVersion != nil {
+                    await health.deleteCheckIn(id: c.id)
+                    c.healthVersion = nil
+                }
+            } else if c.healthVersion != version {
+                if await health.writeCheckIn(id: c.id, takenAt: c.takenAt, body: c.body, version: version) {
+                    c.healthVersion = version
+                }
+            }
+        }
+        try? context.save()
     }
 
     /// Makes Apple Health match the entries: write the missing ones, remove deleted ones.
@@ -205,9 +266,19 @@ enum Wire {
         let deletedAt: String?
     }
 
+    struct CheckIn: Decodable {
+        let id: String
+        let takenAt: String
+        let updatedAt: String
+        let deletedAt: String?
+        let body: CheckInBody
+    }
+
     struct Reply: Decodable {
         let cursor: Int
         let changes: [Entry]
+        /// Absent from a server older than 0.2.
+        let checkins: [CheckIn]?
     }
 
     nonisolated(unsafe) private static let formatter: ISO8601DateFormatter = {
@@ -230,6 +301,15 @@ enum Wire {
         ]
         out["deletedAt"] = e.deletedAt.map(string) ?? NSNull()
         return out
+    }
+
+    @MainActor
+    static func encode(_ c: WeightLog.CheckIn) -> [String: Any] {
+        let body = (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(c.body))) ?? [:]
+        return [
+            "id": c.id.uuidString, "takenAt": string(c.takenAt), "updatedAt": string(c.updatedAt),
+            "deletedAt": c.deletedAt.map(string) ?? NSNull(), "body": body,
+        ]
     }
 }
 

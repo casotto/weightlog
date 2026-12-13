@@ -1,5 +1,6 @@
 import SwiftData
 import SwiftUI
+import UserNotifications
 
 struct HistoryView: View {
     let unit: WeightUnit
@@ -13,8 +14,91 @@ struct HistoryView: View {
            sort: \WeightEntry.date, order: .reverse)
     private var entries: [WeightEntry]
 
+    @Query(filter: #Predicate<CheckIn> { $0.deletedAt == nil }, sort: \CheckIn.takenAt, order: .reverse)
+    private var checkIns: [CheckIn]
+
+    @State private var tab = 0
+    @State private var editing: CheckIn?
+
     var body: some View {
         NavigationStack {
+            Group {
+                if tab == 0 { dailyList } else { weeklyList }
+            }
+            .safeAreaInset(edge: .top) {
+                Picker("History", selection: $tab) {
+                    Text("Daily").tag(0)
+                    Text("Weekly").tag(1)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal)
+                .padding(.bottom, 6)
+                .background(.bar)
+            }
+            .navigationTitle("History")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+            }
+            .fullScreenCover(item: $editing) { CheckInFlowView(existing: $0) }
+        }
+    }
+
+    private var weeklyList: some View {
+        List {
+            ForEach(checkIns) { c in
+                Button { editing = c } label: { weeklyRow(c) }
+                    .foregroundStyle(.primary)
+            }
+            .onDelete(perform: deleteCheckIns)
+        }
+        .overlay {
+            if checkIns.isEmpty {
+                ContentUnavailableView("No check-ins yet", systemImage: "scalemass",
+                                       description: Text("Start one from the Weekly check-in card."))
+            }
+        }
+    }
+
+    private func weeklyRow(_ c: CheckIn) -> some View {
+        let all = Array(checkIns)
+        let parts: [(Metric, String)] = [(.waist, "Waist"), (.fat, "Fat"), (.visceral, "Visceral")]
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(c.takenAt.formatted(date: .abbreviated, time: .shortened)).font(.headline)
+            HStack(spacing: 12) {
+                ForEach(parts, id: \.0) { m, label in
+                    if let v = c.body.value(m.key) {
+                        let prev = CheckInMath.previous({ $0.value(m.key) }, before: c.takenAt, in: all, excluding: c.id)
+                        HStack(spacing: 3) {
+                            Text("\(label) \(m.format(v))").monospacedDigit()
+                            if let prev {
+                                let d = v - prev.value
+                                Text(d < 0 ? "▼" : (d > 0 ? "▲" : "="))
+                                    .foregroundStyle(DeltaChip.color(d, good: m.good, neutralBand: 0, decimals: m.decimals))
+                            }
+                        }
+                    } else if c.body.isNotRead(m.key) {
+                        Text("\(label) –").foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .font(.caption)
+        }
+    }
+
+    private func deleteCheckIns(at offsets: IndexSet) {
+        for c in offsets.map({ checkIns[$0] }) {
+            c.deletedAt = .now
+            c.updatedAt = .now
+        }
+        try? context.save()
+        Task {
+            await sync.reconcileCheckIns(context: context, health: health)
+            await sync.sync(context: context, health: health)
+        }
+    }
+
+    private var dailyList: some View {
             List {
                 ForEach(entries) { entry in
                     HStack {
@@ -37,12 +121,6 @@ struct HistoryView: View {
                     ContentUnavailableView("No weights yet", systemImage: "scalemass")
                 }
             }
-            .navigationTitle("History")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
-            }
-        }
     }
 
     private func delete(at offsets: IndexSet) {
@@ -70,6 +148,10 @@ struct SettingsView: View {
     @Environment(HealthKitBridge.self) private var health
     @Environment(ServerSync.self) private var sync
     @State private var pairCode = ""
+    @State private var heightAtOpen: Double = 0
+    @AppStorage("checkin.weekday") private var checkInWeekday = 7
+    @AppStorage("checkin.reminder") private var reminder = false
+    @AppStorage("checkin.arms") private var arms = ""
 
     var body: some View {
         NavigationStack {
@@ -79,6 +161,7 @@ struct SettingsView: View {
                     LabeledContent("Height (cm)") {
                         TextField("Not set", value: optional($heightCm), format: .number.precision(.fractionLength(0)))
                             .keyboardType(.numberPad)
+                            .accessibilityIdentifier("heightField")
                             .multilineTextAlignment(.trailing)
                     }
                     LabeledContent("Goal weight (\(unit.label))") {
@@ -87,6 +170,23 @@ struct SettingsView: View {
                             .multilineTextAlignment(.trailing)
                     }
                 }
+                Section {
+                    Picker("Check-in day", selection: $checkInWeekday) {
+                        ForEach(1...7, id: \.self) { d in Text(Calendar.current.weekdaySymbols[d - 1]).tag(d) }
+                    }
+                    Toggle("Reminder at 08:00", isOn: $reminder)
+                    Picker("Biceps measured", selection: $arms) {
+                        Text("Not set").tag("")
+                        Text("Relaxed").tag("relaxed")
+                        Text("Flexed").tag("flexed")
+                    }
+                } header: {
+                    Text("Weekly check-in")
+                } footer: {
+                    Text("Pick relaxed or flexed once and keep it, or the biceps numbers cannot be compared.")
+                }
+                .onChange(of: reminder) { _, _ in Task { await CheckInReminder.update(on: reminder, weekday: checkInWeekday) } }
+                .onChange(of: checkInWeekday) { _, _ in Task { await CheckInReminder.update(on: reminder, weekday: checkInWeekday) } }
                 Section("Apple Health") {
                     LabeledContent("Status", value: statusText)
                     if health.status == .notDetermined || health.status == .denied {
@@ -110,6 +210,11 @@ struct SettingsView: View {
             }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
+            .onAppear { heightAtOpen = heightCm }
+            .onDisappear {
+                // Height goes to Apple Health when it changes (only if Health already allows it).
+                if heightCm > 0, heightCm != heightAtOpen { Task { await health.saveHeight(cm: heightCm) } }
+            }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
             }
@@ -195,5 +300,25 @@ struct SettingsView: View {
         case .entitlementMissing: "Not in signing profile"
         case .unavailable: "Unavailable"
         }
+    }
+}
+
+/// The optional weekly reminder: one repeating local notification on the check-in day.
+enum CheckInReminder {
+    static let id = "checkin.reminder"
+
+    static func update(on: Bool, weekday: Int) async {
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: [id])
+        guard on, (try? await center.requestAuthorization(options: [.alert, .sound])) == true else { return }
+        let content = UNMutableNotificationContent()
+        content.title = "Weekly check-in"
+        content.body = "Omron and tape, before breakfast."
+        var when = DateComponents()
+        when.weekday = weekday
+        when.hour = 8
+        let request = UNNotificationRequest(identifier: id, content: content,
+                                            trigger: UNCalendarNotificationTrigger(dateMatching: when, repeats: true))
+        try? await center.add(request)
     }
 }

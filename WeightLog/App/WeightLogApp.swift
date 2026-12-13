@@ -17,7 +17,7 @@ struct WeightLogApp: App {
         _sync = State(initialValue: ServerSync())
         do {
             container = try ModelContainer(
-                for: WeightEntry.self,
+                for: WeightEntry.self, CheckIn.self,
                 configurations: ModelConfiguration(isStoredInMemoryOnly: reset)
             )
         } catch {

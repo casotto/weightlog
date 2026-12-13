@@ -49,6 +49,23 @@ PAIR_MAX_TRIES = 5
 MAX_BODY = 1 << 20
 KG_MIN, KG_MAX = 20.0, 400.0
 
+# Weekly check-in fields the server accepts, with their allowed ranges. Unknown keys
+# are refused, so a typo on a client can never add a stray series to the record.
+CHECKIN_FIELDS: dict[str, tuple[float, float]] = {
+    "omron.weightKg": (20, 400),
+    "omron.fatPct": (1, 80),
+    "omron.musclePct": (5, 80),
+    "omron.visceral": (1, 30),
+    "omron.restingKcal": (500, 5000),
+    "tape.neckCm": (10, 250),
+    "tape.waistCm": (10, 250),
+    "tape.hipsCm": (10, 250),
+    "tape.bicepsRCm": (10, 250),
+    "tape.bicepsLCm": (10, 250),
+}
+ARM_STATES = {"relaxed", "flexed"}
+NOTE_MAX = 500
+
 _lock = threading.Lock()
 
 SCHEMA = """
@@ -62,6 +79,16 @@ CREATE TABLE IF NOT EXISTS entries (
     seq INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS entries_seq ON entries(seq);
+CREATE TABLE IF NOT EXISTS checkins (
+    id TEXT PRIMARY KEY,
+    taken_at TEXT NOT NULL,      -- ISO 8601 UTC, ms precision
+    updated_at TEXT NOT NULL,    -- newest wins, for the whole check-in
+    deleted_at TEXT,             -- tombstone
+    source TEXT NOT NULL,        -- 'app' or 'vitals'
+    seq INTEGER NOT NULL,        -- shares the counter with entries
+    body TEXT NOT NULL           -- JSON: {"fields": {key: number}, "notRead": [key], "armState", "note"}
+);
+CREATE INDEX IF NOT EXISTS checkins_seq ON checkins(seq);
 CREATE TABLE IF NOT EXISTS devices (
     token_hash TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -106,8 +133,14 @@ def sha(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def max_seq(db: sqlite3.Connection) -> int:
+    return db.execute(
+        "SELECT MAX((SELECT COALESCE(MAX(seq), 0) FROM entries), (SELECT COALESCE(MAX(seq), 0) FROM checkins))"
+    ).fetchone()[0]
+
+
 def next_seq(db: sqlite3.Connection) -> int:
-    return (db.execute("SELECT COALESCE(MAX(seq), 0) FROM entries").fetchone()[0]) + 1
+    return max_seq(db) + 1
 
 
 def upsert(db: sqlite3.Connection, e: dict, source: str = "app") -> bool:
@@ -140,6 +173,66 @@ def validate_entry(raw: dict) -> dict:
     }
 
 
+def upsert_checkin(db: sqlite3.Connection, c: dict, source: str = "app") -> bool:
+    """Apply one check-in if it is newer than the server's copy. Returns True if written."""
+    row = db.execute("SELECT updated_at FROM checkins WHERE id = ?", (c["id"],)).fetchone()
+    if row and row["updated_at"] >= c["updatedAt"]:
+        return False
+    db.execute(
+        """INSERT INTO checkins (id, taken_at, updated_at, deleted_at, source, seq, body)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET taken_at=excluded.taken_at, updated_at=excluded.updated_at,
+             deleted_at=excluded.deleted_at, seq=excluded.seq, body=excluded.body""",
+        (c["id"], c["takenAt"], c["updatedAt"], c.get("deletedAt"), source, next_seq(db),
+         json.dumps(c["body"], sort_keys=True)),
+    )
+    return True
+
+
+def validate_checkin(raw: dict) -> dict:
+    checkin_id = str(uuid.UUID(str(raw["id"]))).upper()
+    body = raw.get("body") or {}
+    if not isinstance(body, dict):
+        raise ValueError("body must be an object")
+    fields = body.get("fields") or {}
+    if not isinstance(fields, dict):
+        raise ValueError("fields must be an object")
+    clean: dict[str, float] = {}
+    for key, value in fields.items():
+        if key not in CHECKIN_FIELDS:
+            raise ValueError(f"unknown field: {key}")
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{key} must be a number")
+        low, high = CHECKIN_FIELDS[key]
+        if not low <= float(value) <= high:
+            raise ValueError(f"{key} out of range: {value}")
+        clean[key] = round(float(value), 2)
+    not_read = body.get("notRead") or []
+    if not isinstance(not_read, list) or any(k not in CHECKIN_FIELDS or k in clean for k in not_read):
+        raise ValueError("notRead must list known fields that have no value")
+    arm = body.get("armState")
+    if arm is not None and arm not in ARM_STATES:
+        raise ValueError(f"armState must be one of {sorted(ARM_STATES)}")
+    note = body.get("note")
+    if note is not None and (not isinstance(note, str) or len(note) > NOTE_MAX):
+        raise ValueError(f"note must be text of at most {NOTE_MAX} characters")
+    deleted = raw.get("deletedAt")
+    return {
+        "id": checkin_id,
+        "takenAt": parse_iso(raw["takenAt"]),
+        "updatedAt": parse_iso(raw["updatedAt"]),
+        "deletedAt": parse_iso(deleted) if deleted else None,
+        "body": {"fields": clean, "notRead": sorted(set(not_read)), "armState": arm, "note": note or None},
+    }
+
+
+def checkin_to_json(r: sqlite3.Row) -> dict:
+    return {
+        "id": r["id"], "takenAt": r["taken_at"], "updatedAt": r["updated_at"],
+        "deletedAt": r["deleted_at"], "source": r["source"], "seq": r["seq"], "body": json.loads(r["body"]),
+    }
+
+
 def row_to_json(r: sqlite3.Row) -> dict:
     return {
         "id": r["id"], "kg": r["kg"], "date": r["date"], "updatedAt": r["updated_at"],
@@ -147,18 +240,23 @@ def row_to_json(r: sqlite3.Row) -> dict:
     }
 
 
-def sync(db: sqlite3.Connection, since: int, changes: list[dict]) -> dict:
+def sync(db: sqlite3.Connection, since: int, changes: list[dict], checkins: list[dict] | None = None) -> dict:
+    """One exchange. `checkins` is optional so a 0.1 app, which never sends it, keeps working;
+    the reply's extra `checkins` key is ignored by its decoder."""
     with _lock:
         db.execute("BEGIN IMMEDIATE")
         try:
             applied = sum(upsert(db, validate_entry(c)) for c in changes)
+            applied += sum(upsert_checkin(db, validate_checkin(c)) for c in (checkins or []))
             db.execute("COMMIT")
         except Exception:
             db.execute("ROLLBACK")
             raise
         rows = db.execute("SELECT * FROM entries WHERE seq > ? ORDER BY seq", (since,)).fetchall()
-        cursor = db.execute("SELECT COALESCE(MAX(seq), 0) FROM entries").fetchone()[0]
-    return {"cursor": cursor, "applied": applied, "changes": [row_to_json(r) for r in rows]}
+        crows = db.execute("SELECT * FROM checkins WHERE seq > ? ORDER BY seq", (since,)).fetchall()
+        cursor = max_seq(db)
+    return {"cursor": cursor, "applied": applied, "changes": [row_to_json(r) for r in rows],
+            "checkins": [checkin_to_json(r) for r in crows]}
 
 
 def create_pair_code(db: sqlite3.Connection) -> str:
@@ -197,6 +295,54 @@ def device_for(db: sqlite3.Connection, token: str) -> sqlite3.Row | None:
     return row
 
 
+# ---------- check-in export (read by the workout coach) ----------
+
+def live_checkins(db: sqlite3.Connection) -> list[dict]:
+    rows = db.execute("SELECT * FROM checkins WHERE deleted_at IS NULL ORDER BY taken_at").fetchall()
+    return [checkin_to_json(r) for r in rows]
+
+
+def _cell(body: dict, key: str, fmt: str, suffix: str = "") -> str:
+    if key in body["fields"]:
+        return format(body["fields"][key], fmt) + suffix
+    return "not read" if key in body["notRead"] else "—"
+
+
+def checkins_markdown(db: sqlite3.Connection, tz_name: str = LOCAL_TZ) -> str:
+    """The check-ins as two tables in the column order of coach/vitals.md (Omron log, tape log).
+    Fat and muscle mass are derived from the Omron weight. One reading per check-in."""
+    from zoneinfo import ZoneInfo
+    tz = ZoneInfo(tz_name)
+    items = live_checkins(db)
+    omron, tape = [], []
+    for c in items:
+        local = datetime.fromisoformat(c["takenAt"].replace("Z", "+00:00")).astimezone(tz)
+        b, f = c["body"], c["body"]["fields"]
+        keys = set(f) | set(b["notRead"])
+        if any(k.startswith("omron.") for k in keys):
+            w = f.get("omron.weightKg")
+            fat = f"~{w * f['omron.fatPct'] / 100:.1f} kg" if w and "omron.fatPct" in f else "—"
+            mus = f"~{w * f['omron.musclePct'] / 100:.1f} kg" if w and "omron.musclePct" in f else "—"
+            omron.append(f"| {local:%Y-%m-%d} | {local:%H:%M} | {_cell(b, 'omron.weightKg', '.1f', ' kg')} "
+                         f"| {_cell(b, 'omron.fatPct', '.1f', '%')} | {fat} | {_cell(b, 'omron.musclePct', '.1f', '%')} "
+                         f"| {mus} | {_cell(b, 'omron.visceral', '.0f')} | {_cell(b, 'omron.restingKcal', ',.0f', ' kcal')} |")
+        if any(k.startswith("tape.") for k in keys):
+            tape.append(f"| {local:%Y-%m-%d} | {_cell(b, 'tape.neckCm', '.1f')} | {_cell(b, 'tape.waistCm', '.1f')} "
+                        f"| {_cell(b, 'tape.hipsCm', '.1f')} | {_cell(b, 'tape.bicepsRCm', '.1f')} "
+                        f"| {_cell(b, 'tape.bicepsLCm', '.1f')} | {b.get('armState') or '—'} |")
+    notes = [f"- {c['takenAt'][:10]}: {c['body']['note']}" for c in items if c["body"].get("note")]
+    out = [f"# Weight Log check-ins ({len(items)}, times in {tz_name})", "",
+           "## Omron (one reading per check-in)", "",
+           "| Date | Time | Weight | Body fat | Fat mass | Muscle | Muscle mass | Visceral | RM |",
+           "|---|---|---|---|---|---|---|---|---|", *omron, "",
+           "## Tape (cm)", "",
+           "| Date | Neck | Waist (navel) | Hips | Biceps R | Biceps L | Arms |",
+           "|---|---|---|---|---|---|---|", *tape, ""]
+    if notes:
+        out += ["## Notes", "", *notes, ""]
+    return "\n".join(out)
+
+
 # ---------- HTTP ----------
 
 class Handler(BaseHTTPRequestHandler):
@@ -212,6 +358,15 @@ class Handler(BaseHTTPRequestHandler):
         data = json.dumps(body).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def send_text(self, status: int, body: str, kind: str = "text/markdown") -> None:
+        data = body.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", f"{kind}; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -293,7 +448,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not self.device():
                     return
                 body = self.read_json()
-                return self.send_json(200, sync(self.db, int(body.get("since", 0)), list(body.get("changes", []))))
+                return self.send_json(200, sync(self.db, int(body.get("since", 0)), list(body.get("changes", [])),
+                                                list(body.get("checkins", []))))
             if path in ("/pair", "/devices/revoke") and not self.same_origin():
                 return self.send_html(403, "<p>Cross-site request refused.</p>")
             if path == "/pair":
@@ -352,7 +508,12 @@ class LanHandler(Handler):
     def do_GET(self):
         if not self.host_ok():
             return
-        if self.path.split("?")[0] != "/":
+        path = self.path.split("?")[0]
+        if path == "/checkins.md":
+            return self.send_text(200, checkins_markdown(self.db))
+        if path == "/checkins.json":
+            return self.send_json(200, {"checkins": live_checkins(self.db)})
+        if path != "/":
             return self.send_json(404, {"error": "not found"})
         from zoneinfo import ZoneInfo
         tz = ZoneInfo(LOCAL_TZ)
@@ -369,7 +530,23 @@ table{{border-collapse:collapse;width:100%}}td,th{{text-align:left;padding:4px 6
 <h1>Weight Log history</h1><p>{len(rows)} entries, read-only. Times in {html.escape(LOCAL_TZ)}.
 Source <b>vitals</b> = imported from workout/coach/vitals.md; <b>app</b> = logged on the phone.
 Pair devices from the tailnet address.</p>
+<h2>Weekly check-ins</h2>{self.checkin_table(tz)}
+<p>Same data as Markdown: <a href="/checkins.md">checkins.md</a> · JSON: <a href="/checkins.json">checkins.json</a></p>
+<h2>Daily weights</h2>
 <table><tr><th>Date</th><th>kg</th><th>Source</th></tr>{body}</table>""")
+
+    def checkin_table(self, tz) -> str:
+        cols = [("omron.weightKg", "Omron kg"), ("omron.fatPct", "Fat %"), ("omron.musclePct", "Muscle %"),
+                ("omron.visceral", "Visc."), ("tape.waistCm", "Waist"), ("tape.neckCm", "Neck"),
+                ("tape.hipsCm", "Hips")]
+        rows = []
+        for c in reversed(live_checkins(self.db)):
+            local = datetime.fromisoformat(c["takenAt"].replace("Z", "+00:00")).astimezone(tz)
+            cells = "".join(f"<td>{html.escape(_cell(c['body'], k, 'g'))}</td>" for k, _ in cols)
+            rows.append(f"<tr><td>{local:%Y-%m-%d %H:%M}</td>{cells}<td>{html.escape(c['source'])}</td></tr>")
+        head = "".join(f"<th>{t}</th>" for _, t in cols)
+        return (f"<table><tr><th>Date</th>{head}<th>Source</th></tr>{''.join(rows)}</table>" if rows
+                else "<p>No check-ins yet.</p>")
 
     # Fail closed: never trust the Tailscale header or a token here, and refuse
     # every method but GET, even ones a future version of Handler might add.

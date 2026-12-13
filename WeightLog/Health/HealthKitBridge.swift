@@ -1,6 +1,9 @@
 import Foundation
 import HealthKit
 import Observation
+import os
+
+private let log = Logger(subsystem: "dev.miniapps.weightlog", category: "health")
 
 /// Writes logged weights to Apple Health and reads the latest one back.
 @MainActor
@@ -104,6 +107,108 @@ final class HealthKitBridge {
         return samples.contains { sample in
             sample.metadata?[HKMetadataKeySyncIdentifier] as? String != id.uuidString
                 && abs(sample.quantity.doubleValue(for: .gramUnit(with: .kilo)) - kg) < 0.05
+        }
+    }
+
+    // MARK: Weekly check-ins
+
+    /// Types a check-in writes. Asked for the first time a check-in is saved, not at launch.
+    private let bodyFat = HKQuantityType(.bodyFatPercentage)
+    private let leanMass = HKQuantityType(.leanBodyMass)
+    private let waist = HKQuantityType(.waistCircumference)
+    private let height = HKQuantityType(.height)
+    private var checkInTypes: [HKQuantityType] { [bodyFat, leanMass, waist, height] }
+
+    private func authorized(_ type: HKQuantityType) async -> Bool {
+        let store = self.store
+        return await Task.detached { store.authorizationStatus(for: type) }.value == .sharingAuthorized
+    }
+
+    /// True if Health allows at least one of the types a check-in writes. One lookup per sync.
+    func canWriteCheckIns() async -> Bool {
+        guard HKHealthStore.isHealthDataAvailable(), Self.hasHealthKitEntitlement else { return false }
+        let store = self.store, types = [bodyFat, leanMass, waist]
+        return await Task.detached {
+            types.contains { store.authorizationStatus(for: $0) == .sharingAuthorized }
+        }.value
+    }
+
+    /// True while iOS has not yet asked about any of the check-in types.
+    func checkInAccessUndetermined() async -> Bool {
+        guard HKHealthStore.isHealthDataAvailable(), Self.hasHealthKitEntitlement else { return false }
+        let store = self.store, types = checkInTypes
+        let undetermined = await Task.detached {
+            types.contains { store.authorizationStatus(for: $0) == .notDetermined }
+        }.value
+        log.debug("check-in types undetermined: \(undetermined)")
+        return undetermined
+    }
+
+    /// Shows the iOS Health sheet for the check-in types (iOS lists only the ones not asked yet).
+    func requestCheckInAuthorization() async {
+        guard HKHealthStore.isHealthDataAvailable(), Self.hasHealthKitEntitlement else { return }
+        do {
+            log.debug("requesting check-in authorization")
+            try await store.requestAuthorization(toShare: Set(checkInTypes + [bodyMass]), read: [bodyMass])
+            log.debug("check-in authorization request returned")
+            lastError = nil
+        } catch {
+            log.error("check-in authorization failed: \(error.localizedDescription, privacy: .public)")
+            lastError = error.localizedDescription
+        }
+        await refreshStatus()
+    }
+
+    /// Writes body fat %, lean body mass and waist for one check-in, and removes the ones
+    /// the check-in no longer has. Each sample's sync identifier is `checkin-<id>-<metric>`,
+    /// so a higher version replaces it. Returns false if Health took none of them, so the
+    /// caller retries later.
+    func writeCheckIn(id: UUID, takenAt: Date, body: CheckInBody, version: Int) async -> Bool {
+        let values: [(HKQuantityType, String, HKQuantity?)] = [
+            (bodyFat, "fat", body.value(Metric.fat.key).map { HKQuantity(unit: .percent(), doubleValue: $0 / 100) }),
+            (leanMass, "lean", CheckInMath.leanMassKg(body).map { HKQuantity(unit: .gramUnit(with: .kilo), doubleValue: $0) }),
+            (waist, "waist", body.value(Metric.waist.key).map { HKQuantity(unit: .meterUnit(with: .centi), doubleValue: $0) }),
+        ]
+        var wrote = false
+        for (type, suffix, quantity) in values {
+            guard await authorized(type) else { continue }
+            let syncID = "checkin-\(id.uuidString)-\(suffix)"
+            if let quantity {
+                let sample = HKQuantitySample(type: type, quantity: quantity, start: takenAt, end: takenAt, metadata: [
+                    HKMetadataKeySyncIdentifier: syncID,
+                    HKMetadataKeySyncVersion: version,
+                ])
+                do { try await store.save(sample); wrote = true } catch { lastError = error.localizedDescription }
+            } else {
+                await deleteOwn(type, syncID: syncID)
+                wrote = true
+            }
+        }
+        log.debug("check-in written to Health: \(wrote)")
+        return wrote
+    }
+
+    func deleteCheckIn(id: UUID) async {
+        for (type, suffix) in [(bodyFat, "fat"), (leanMass, "lean"), (waist, "waist")] where await authorized(type) {
+            await deleteOwn(type, syncID: "checkin-\(id.uuidString)-\(suffix)")
+        }
+    }
+
+    /// Height from Settings. One sample, replaced on every change.
+    func saveHeight(cm: Double) async {
+        guard cm > 0, await authorized(height) else { return }
+        let sample = HKQuantitySample(
+            type: height, quantity: HKQuantity(unit: .meterUnit(with: .centi), doubleValue: cm),
+            start: .now, end: .now,
+            metadata: [HKMetadataKeySyncIdentifier: "profile-height",
+                       HKMetadataKeySyncVersion: Int(Date.now.timeIntervalSince1970 * 1000)])
+        do { try await store.save(sample) } catch { lastError = error.localizedDescription }
+    }
+
+    private func deleteOwn(_ type: HKQuantityType, syncID: String) async {
+        let predicate = HKQuery.predicateForObjects(withMetadataKey: HKMetadataKeySyncIdentifier, allowedValues: [syncID])
+        do { _ = try await store.deleteObjects(of: type, predicate: predicate) } catch {
+            lastError = error.localizedDescription
         }
     }
 

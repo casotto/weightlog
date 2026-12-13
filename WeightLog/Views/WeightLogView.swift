@@ -10,6 +10,10 @@ struct WeightLogView: View {
     @Query(filter: #Predicate<WeightEntry> { $0.deletedAt == nil }, sort: \WeightEntry.date)
     private var entries: [WeightEntry]
 
+    @Query(filter: #Predicate<CheckIn> { $0.deletedAt == nil }, sort: \CheckIn.takenAt)
+    private var checkIns: [CheckIn]
+    @AppStorage("checkin.weekday") private var checkInWeekday = 7
+
     @AppStorage("unit") private var unit: WeightUnit = .metric
     @AppStorage("heightCm") private var heightCm: Double = 0
     @AppStorage("goalKg") private var goalKg: Double = 0
@@ -20,6 +24,7 @@ struct WeightLogView: View {
     @State private var logged = 0
     @State private var showHistory = false
     @State private var showSettings = false
+    @State private var showCheckIn = false
 
     private let tint = Color.pink
     private let card = Color(.secondarySystemBackground)
@@ -32,9 +37,11 @@ struct WeightLogView: View {
             VStack(spacing: 14) {
                 statCards
                 dateRow
+                checkInCard
                 Spacer(minLength: 0)
                 currentWeight
-                RulerPicker(tenths: tenthsBinding, range: unit.tenthsRange, unitLabel: unit.label, tint: tint)
+                RulerPicker(ticks: tenthsBinding, range: unit.tenthsRange, scale: .tenths(unit.label),
+                            ghost: latest.map { unit.tenths(fromKg: $0.kg) }, tint: tint)
                     .id(unit)
                 unitToggle
                 Spacer(minLength: 0)
@@ -56,6 +63,7 @@ struct WeightLogView: View {
                 }
             }
             .sheet(isPresented: $showHistory) { HistoryView(unit: unit) }
+            .fullScreenCover(isPresented: $showCheckIn) { CheckInFlowView() }
             .sheet(isPresented: $showSettings) {
                 SettingsView(unit: unit, heightCm: $heightCm, goalKg: $goalKg)
             }
@@ -135,7 +143,57 @@ struct WeightLogView: View {
                     .contentTransition(.numericText())
                 Text(unit.label).font(.title3)
             }
+            DeltaChip(delta: latest.flatMap { last in
+                let d = unit.fromKg(kg) - unit.fromKg(last.kg)
+                return abs(d) < 0.05 ? nil : d
+            }, unit: unit.label, good: .down, reference: latest.map { "vs last (\(unit.format(kg: $0.kg)))" } ?? "")
         }
+    }
+
+    private var checkInCard: some View {
+        let last = checkIns.last
+        let state = CheckInSchedule.state(lastCheckIn: last?.takenAt, weekday: checkInWeekday)
+        let status: (String, Color) = switch state {
+        case .dueToday: ("Due today", tint)
+        case .overdue(let days): ("Overdue \(days) day\(days == 1 ? "" : "s")", .orange)
+        case .next(let date): ("Next: \(date.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated)))", .secondary)
+        }
+        return Button { showCheckIn = true } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "scalemass").font(.title3).foregroundStyle(tint)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        Text("Weekly check-in").font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Text(status.0).font(.caption.weight(.semibold)).foregroundStyle(status.1)
+                    }
+                    Text(checkInSubtitle(last)).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(card, in: RoundedRectangle(cornerRadius: 12))
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("checkInCard")
+    }
+
+    private func checkInSubtitle(_ last: CheckIn?) -> String {
+        guard let last else {
+            return CheckInDraft.load() == nil ? "Omron and tape, once a week" : "Draft saved, tap to continue"
+        }
+        let day = last.takenAt.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated))
+        for m in [Metric.waist, Metric.fat, Metric.weight] {
+            guard let v = last.body.value(m.key),
+                  let prev = CheckInMath.previous({ $0.value(m.key) }, before: last.takenAt, in: checkIns, excluding: last.id)
+            else { continue }
+            let d = v - prev.value
+            let arrow = d < 0 ? "▼" : (d > 0 ? "▲" : "=")
+            let name = m == .waist ? "waist" : (m == .fat ? "body fat" : "Omron weight")
+            return "Last: \(day) · \(name) \(arrow) \(m.format(abs(d))) \(m.unit)"
+        }
+        return "Last: \(day)"
     }
 
     private var unitToggle: some View {
