@@ -34,6 +34,10 @@ DB_PATH = os.environ.get("WL_DB", "weightlog.db")
 HOSTS = {h.strip() for h in os.environ.get("WL_HOSTS", "").split(",") if h.strip()}
 # Local dev and tests have no tailscale in front; this lets them mint codes.
 TRUST_NO_TAILSCALE = os.environ.get("WL_TRUST_LOCAL") == "1"
+# Tailnet logins allowed to use the page and mint codes. Other containers on the
+# docker bridge can reach the port and forge the header, so an exact match narrows
+# who can pair even then. Empty = any tailnet login.
+OWNERS = {o.strip().lower() for o in os.environ.get("WL_OWNER", "").split(",") if o.strip()}
 
 PAIR_TTL_S = 300
 PAIR_MAX_TRIES = 5
@@ -218,11 +222,19 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def read_json(self) -> dict:
+    def read_body(self) -> bytes:
         length = int(self.headers.get("Content-Length") or 0)
-        if length > MAX_BODY:
-            raise ValueError("body too large")
-        return json.loads(self.rfile.read(length) or b"{}")
+        if length < 0 or length > MAX_BODY:
+            raise ValueError("bad body length")
+        return self.rfile.read(length)
+
+    def read_json(self) -> dict:
+        return json.loads(self.read_body() or b"{}")
+
+    def same_origin(self) -> bool:
+        """Form posts must come from this page (CSRF). Browsers send Origin on POST."""
+        origin = self.headers.get("Origin")
+        return origin is None or origin.split("://", 1)[-1] == self.headers.get("Host", "")
 
     def host_ok(self) -> bool:
         if not HOSTS or self.headers.get("Host", "") in HOSTS:
@@ -232,7 +244,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def tailnet_user(self) -> str | None:
         user = self.headers.get("Tailscale-User-Login")
-        return user or ("local" if TRUST_NO_TAILSCALE else None)
+        if user and (not OWNERS or user.lower() in OWNERS):
+            return user
+        return "local" if TRUST_NO_TAILSCALE else None
 
     def device(self) -> sqlite3.Row | None:
         auth = self.headers.get("Authorization", "")
@@ -275,6 +289,8 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 body = self.read_json()
                 return self.send_json(200, sync(self.db, int(body.get("since", 0)), list(body.get("changes", []))))
+            if path in ("/pair", "/devices/revoke") and not self.same_origin():
+                return self.send_html(403, "<p>Cross-site request refused.</p>")
             if path == "/pair":
                 # Form post from the page below. Only a tailnet identity may mint a code.
                 if not self.tailnet_user():
@@ -283,8 +299,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/devices/revoke":
                 if not self.tailnet_user():
                     return self.send_html(403, "<p>Open this page through the tailnet address.</p>")
-                length = int(self.headers.get("Content-Length") or 0)
-                form = dict(p.split("=", 1) for p in self.rfile.read(length).decode().split("&") if "=" in p)
+                form = dict(p.split("=", 1) for p in self.read_body().decode().split("&") if "=" in p)
                 with _lock:
                     self.db.execute("DELETE FROM devices WHERE token_hash = ?", (form.get("h", ""),))
                 return self.page()

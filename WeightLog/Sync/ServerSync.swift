@@ -60,7 +60,10 @@ final class ServerSync {
                 state = .failed(status == 403 ? "The code is wrong or expired. Make a new one." : "Server answered HTTP \(status).")
                 return false
             }
-            Keychain.write(Keys.token, token)
+            guard Keychain.write(Keys.token, token) else {
+                state = .failed("Could not save the pairing in the Keychain. Nothing was stored.")
+                return false
+            }
             cursor = 0   // a new pairing pulls everything
             state = .idle
             return true
@@ -245,28 +248,20 @@ enum Keychain {
         q[kSecReturnData as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
         var out: AnyObject?
-        if SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let data = out as? Data {
-            return String(data: data, encoding: .utf8)
-        }
-        return UserDefaults.standard.string(forKey: fallbackKey(key))
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let data = out as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
     }
 
-    static func write(_ key: String, _ value: String) {
+    @discardableResult
+    static func write(_ key: String, _ value: String) -> Bool {
         delete(key)
         var q = query(key)
         q[kSecValueData as String] = Data(value.utf8)
         q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        // A re-signed sideload build can lack a usable keychain group; then keep the token
-        // in the app's own sandbox rather than silently losing the pairing.
-        if SecItemAdd(q as CFDictionary, nil) != errSecSuccess {
-            UserDefaults.standard.set(value, forKey: fallbackKey(key))
-        }
+        return SecItemAdd(q as CFDictionary, nil) == errSecSuccess
     }
 
     static func delete(_ key: String) {
         SecItemDelete(query(key) as CFDictionary)
-        UserDefaults.standard.removeObject(forKey: fallbackKey(key))
     }
-
-    private static func fallbackKey(_ key: String) -> String { "keychain-fallback.\(key)" }
 }

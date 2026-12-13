@@ -70,6 +70,18 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.call("GET", "/")[0], 403)
         self.assertEqual(self.call("POST", "/pair")[0], 403)
 
+    def test_cross_site_post_refused(self):
+        h = {"Tailscale-User-Login": "me", "Origin": "https://evil.example"}
+        self.assertEqual(self.call("POST", "/pair", headers=h)[0], 403)
+
+    def test_owner_allowlist(self):
+        server.OWNERS = {"me@example.com"}
+        try:
+            self.assertEqual(self.call("GET", "/", headers={"Tailscale-User-Login": "other@x"})[0], 403)
+            self.assertEqual(self.call("GET", "/", headers={"Tailscale-User-Login": "Me@Example.com"})[0], 200)
+        finally:
+            server.OWNERS = set()
+
     def test_code_single_use_and_wrong_code(self):
         status, page = self.call("POST", "/pair", headers={"Tailscale-User-Login": "me"})
         code = re.search(r'class="code">([A-Z0-9-]+)<', page).group(1)
