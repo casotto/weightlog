@@ -96,6 +96,8 @@ class ServerTest(unittest.TestCase):
             self.assertEqual(self.call("POST", "/pair", headers=forged)[0], 403)
             self.assertEqual(self.call("POST", "/api/pair/redeem", {"code": "x"})[0], 403)
             self.assertEqual(self.call("GET", "/api/entries")[0], 404)
+            for method in ("PUT", "PATCH", "DELETE"):
+                self.assertEqual(self.call(method, "/api/sync", {})[0], 403, method)
         finally:
             self.base = base
             lan.shutdown()

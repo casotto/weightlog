@@ -371,8 +371,19 @@ Source <b>vitals</b> = imported from workout/coach/vitals.md; <b>app</b> = logge
 Pair devices from the tailnet address.</p>
 <table><tr><th>Date</th><th>kg</th><th>Source</th></tr>{body}</table>""")
 
-    def do_POST(self):
+    # Fail closed: never trust the Tailscale header or a token here, and refuse
+    # every method but GET, even ones a future version of Handler might add.
+    def tailnet_user(self):
+        return None
+
+    def device(self):
         self.send_json(403, {"error": "read-only"})
+        return None
+
+    def _deny(self):
+        self.send_json(403, {"error": "read-only"})
+
+    do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = _deny
 
 
 def main() -> None:
