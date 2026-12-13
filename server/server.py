@@ -39,6 +39,11 @@ TRUST_NO_TAILSCALE = os.environ.get("WL_TRUST_LOCAL") == "1"
 # who can pair even then. Empty = any tailnet login.
 OWNERS = {o.strip().lower() for o in os.environ.get("WL_OWNER", "").split(",") if o.strip()}
 
+# Optional read-only LAN view on a second port: the entry list, nothing else. It never
+# trusts the Tailscale header, so a LAN client cannot pair, revoke or call the API.
+LAN_PORT = int(os.environ.get("WL_LAN_PORT", "0"))
+LOCAL_TZ = os.environ.get("TZ", "America/Los_Angeles")
+
 PAIR_TTL_S = 300
 PAIR_MAX_TRIES = 5
 MAX_BODY = 1 << 20
@@ -341,8 +346,42 @@ table{{border-collapse:collapse;width:100%}}td,th{{text-align:left;padding:4px 6
 <h2>Latest entries</h2><table><tr><th>Date</th><th>kg</th><th>Source</th></tr>{entry_rows}</table>""")
 
 
+class LanHandler(Handler):
+    """Read-only history page for the home network. Own SQLite connection (WAL reads)."""
+
+    def do_GET(self):
+        if not self.host_ok():
+            return
+        if self.path.split("?")[0] != "/":
+            return self.send_json(404, {"error": "not found"})
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo(LOCAL_TZ)
+        rows = self.db.execute("SELECT * FROM entries WHERE deleted_at IS NULL ORDER BY date DESC").fetchall()
+        body = "".join(
+            f"<tr><td>{datetime.fromisoformat(r['date'].replace('Z', '+00:00')).astimezone(tz):%Y-%m-%d %H:%M}</td>"
+            f"<td>{r['kg']:.1f}</td><td>{html.escape(r['source'])}</td></tr>"
+            for r in rows
+        )
+        self.send_html(200, f"""<!doctype html><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Weight Log history</title>
+<style>body{{font:15px -apple-system,system-ui,sans-serif;max-width:640px;margin:2em auto;padding:0 1em}}
+table{{border-collapse:collapse;width:100%}}td,th{{text-align:left;padding:4px 6px;border-bottom:1px solid #ddd}}</style>
+<h1>Weight Log history</h1><p>{len(rows)} entries, read-only. Times in {html.escape(LOCAL_TZ)}.
+Source <b>vitals</b> = imported from workout/coach/vitals.md; <b>app</b> = logged on the phone.
+Pair devices from the tailnet address.</p>
+<table><tr><th>Date</th><th>kg</th><th>Source</th></tr>{body}</table>""")
+
+    def do_POST(self):
+        self.send_json(403, {"error": "read-only"})
+
+
 def main() -> None:
     Handler.db = connect()
+    if LAN_PORT:
+        LanHandler.db = connect()
+        lan = HTTPServer((BIND, LAN_PORT), LanHandler)
+        threading.Thread(target=lan.serve_forever, daemon=True).start()
+        print(f"weightlog read-only LAN view on {BIND}:{LAN_PORT}", flush=True)
     httpd = HTTPServer((BIND, PORT), Handler)
     print(f"weightlog listening on {BIND}:{PORT}, db {DB_PATH}", flush=True)
     httpd.serve_forever()

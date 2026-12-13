@@ -82,6 +82,24 @@ class ServerTest(unittest.TestCase):
         finally:
             server.OWNERS = set()
 
+    def test_lan_view_is_read_only(self):
+        server.LanHandler.db = server.connect()
+        lan = HTTPServer(("127.0.0.1", 0), server.LanHandler)
+        threading.Thread(target=lan.serve_forever, daemon=True).start()
+        base, self.base = self.base, f"http://127.0.0.1:{lan.server_address[1]}"
+        try:
+            forged = {"Tailscale-User-Login": "me"}
+            status, page = self.call("GET", "/", headers=forged)
+            self.assertEqual(status, 200)
+            self.assertIn("read-only", page)
+            self.assertNotIn("Pair a device", page)
+            self.assertEqual(self.call("POST", "/pair", headers=forged)[0], 403)
+            self.assertEqual(self.call("POST", "/api/pair/redeem", {"code": "x"})[0], 403)
+            self.assertEqual(self.call("GET", "/api/entries")[0], 404)
+        finally:
+            self.base = base
+            lan.shutdown()
+
     def test_code_single_use_and_wrong_code(self):
         status, page = self.call("POST", "/pair", headers={"Tailscale-User-Login": "me"})
         code = re.search(r'class="code">([A-Z0-9-]+)<', page).group(1)

@@ -9,13 +9,13 @@
   <Overview>weightlog — sync server for the Weight Log iPhone app. Stdlib Python + SQLite, source bind-mounted from /mnt/user/appdata/weightlog/src. Tailnet only: the port is published on the host's 127.0.0.1, and `tailscale serve --bg --https=8531 http://127.0.0.1:8530` is the one way in (https://tower.taild152e4.ts.net:8531/). Open that page to pair a phone. Source: github.com/casotto/weightlog (server/).</Overview>
   <Category>Tools: Productivity:</Category>
   <WebUI>https://tower.taild152e4.ts.net:8531/</WebUI>
-  <ExtraParams>--memory=128m --init --entrypoint /init.sh -p 127.0.0.1:8530:8530</ExtraParams>
+  <ExtraParams>--memory=128m --init --entrypoint /init.sh -p 127.0.0.1:8530:8530 -p 192.168.1.10:8532:8532</ExtraParams>
   <PostArgs></PostArgs>
   <Config Name="APP_MODE" Target="APP_MODE" Default="web" Mode="" Description="init.sh runs /app/server.py." Type="Variable" Display="advanced" Required="false" Mask="false">web</Config>
   <Config Name="WL_PORT" Target="WL_PORT" Default="8530" Mode="" Description="Listen port inside the container." Type="Variable" Display="advanced" Required="false" Mask="false">8530</Config>
   <Config Name="WL_BIND" Target="WL_BIND" Default="0.0.0.0" Mode="" Description="Bind inside the container. Host exposure is limited to 127.0.0.1 by ExtraParams." Type="Variable" Display="advanced" Required="true" Mask="false">0.0.0.0</Config>
   <Config Name="WL_DB" Target="WL_DB" Default="/data/weightlog.db" Mode="" Description="SQLite file." Type="Variable" Display="advanced" Required="false" Mask="false">/data/weightlog.db</Config>
-  <Config Name="WL_HOSTS" Target="WL_HOSTS" Default="" Mode="" Description="Allowed Host headers (blocks DNS rebinding)." Type="Variable" Display="always" Required="true" Mask="false">tower.taild152e4.ts.net:8531,tower.taild152e4.ts.net,127.0.0.1:8530</Config>
+  <Config Name="WL_HOSTS" Target="WL_HOSTS" Default="" Mode="" Description="Allowed Host headers (blocks DNS rebinding)." Type="Variable" Display="always" Required="true" Mask="false">tower.taild152e4.ts.net:8531,tower.taild152e4.ts.net,127.0.0.1:8530,192.168.1.10:8532</Config>
   <Config Name="TZ" Target="TZ" Default="America/Los_Angeles" Mode="" Description="Time zone for imports." Type="Variable" Display="advanced" Required="false" Mask="false">America/Los_Angeles</Config>
   <Config Name="src" Target="/app" Default="" Mode="rw" Description="App source, rsync'd from weightlog/server." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/weightlog/src</Config>
   <Config Name="data" Target="/data" Default="" Mode="rw" Description="SQLite DB. The only state — back this up." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/weightlog/data</Config>
