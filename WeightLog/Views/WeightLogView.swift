@@ -4,6 +4,7 @@ import SwiftUI
 struct WeightLogView: View {
     @Environment(\.modelContext) private var context
     @Environment(HealthKitBridge.self) private var health
+    @Environment(ServerSync.self) private var sync
     @Environment(\.scenePhase) private var scenePhase
 
     @Query(filter: #Predicate<WeightEntry> { $0.deletedAt == nil }, sort: \WeightEntry.date)
@@ -59,9 +60,16 @@ struct WeightLogView: View {
                 SettingsView(unit: unit, heightCm: $heightCm, goalKg: $goalKg)
             }
             .sensoryFeedback(.success, trigger: logged)
-            .task { await prefill() }
+            .task {
+                await sync.sync(context: context, health: health)
+                await prefill()
+            }
             .onChange(of: scenePhase) { _, phase in
-                if phase == .active { Task { await health.refreshStatus() } }
+                guard phase == .active else { return }
+                Task {
+                    await health.refreshStatus()
+                    await sync.sync(context: context, health: health)
+                }
             }
         }
         .tint(tint)
@@ -212,10 +220,12 @@ struct WeightLogView: View {
         logged += 1
         date = .now
         Task {
-            if await health.save(id: entry.id, kg: entry.kg, date: entry.date) {
+            if await health.save(id: entry.id, kg: entry.kg, date: entry.date,
+                                 version: Wire.version(entry.updatedAt)) {
                 entry.inHealth = true
                 try? context.save()
             }
+            await sync.sync(context: context, health: health)
         }
     }
 }

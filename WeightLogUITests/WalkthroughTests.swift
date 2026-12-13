@@ -70,6 +70,56 @@ final class WalkthroughTests: XCTestCase {
         XCTAssertTrue(appeared, "Health prompt did not appear from Settings (on a cold simulator, wait a few minutes and retry)")
     }
 
+    /// Pairs with a local test server, pulls its seeded history, and pushes a new weight.
+    /// Tools/sync-e2e.sh starts the server and passes its address in SYNC_SERVER.
+    func testServerSync() throws {
+        guard let server = ProcessInfo.processInfo.environment["SYNC_SERVER"] else {
+            throw XCTSkip("SYNC_SERVER not set; run Tools/sync-e2e.sh")
+        }
+        // Mint a code the way the server page does (the test server trusts localhost).
+        var req = URLRequest(url: URL(string: server + "/pair")!)
+        req.httpMethod = "POST"
+        let done = expectation(description: "code")
+        var code = ""
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            let page = String(decoding: data ?? Data(), as: UTF8.self)
+            if let r = page.range(of: #"class="code">[A-Z0-9-]+"#, options: .regularExpression) {
+                code = String(page[r].dropFirst(#"class="code">"#.count))
+            }
+            done.fulfill()
+        }.resume()
+        wait(for: [done], timeout: 10)
+        XCTAssertEqual(code.count, 9, "could not mint a pairing code")
+
+        XCTAssertTrue(app.buttons["Log Weight"].waitForExistence(timeout: 20))
+        app.buttons["Settings"].tap()
+        let url = app.textFields["serverURL"]
+        XCTAssertTrue(url.waitForExistence(timeout: 5))
+        url.tap()
+        url.press(forDuration: 1.2)
+        if app.menuItems["Select All"].waitForExistence(timeout: 2) { app.menuItems["Select All"].tap() }
+        url.typeText(XCUIKeyboardKey.delete.rawValue + server)
+        type(code, into: app.textFields["pairCode"])
+        shot("sync-pair")
+        app.buttons["Pair"].tap()
+        XCTAssertTrue(app.buttons["Sync now"].waitForExistence(timeout: 15), "pairing failed")
+        let summary = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Sent '")).firstMatch
+        XCTAssertTrue(summary.waitForExistence(timeout: 15), "first sync did not finish")
+        XCTAssertTrue(summary.label.contains("received 3"), summary.label)
+        shot("sync-paired")
+        app.buttons["Done"].tap()
+
+        app.buttons["History"].tap()
+        XCTAssertTrue(app.staticTexts["99.3 kg"].waitForExistence(timeout: 5), "seeded history did not arrive")
+        shot("sync-history")
+        app.buttons["Done"].tap()
+
+        app.buttons["Log Weight"].tap()
+        allowHealthIfAsked()
+        pause(3)   // the log triggers a sync that pushes the new weight
+        shot("sync-logged")
+    }
+
     private func type(_ text: String, into field: XCUIElement) {
         field.tap()
         field.typeText(text)

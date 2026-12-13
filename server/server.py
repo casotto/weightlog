@@ -1,0 +1,337 @@
+"""Weight Log sync server. Stdlib only, one SQLite file.
+
+The phone pairs once with a one-time code, then syncs with a bearer token.
+Sync is per entry: the newest `updatedAt` wins, and a delete is a tombstone
+(`deletedAt` set), so a removal travels like any other edit. Every write gets
+a server sequence number; a device asks for "everything after the last number
+I saw", so pulls are incremental and a lost response is harmless.
+
+Trust boundary: the tailnet. In the container the port is published on the
+host's 127.0.0.1 only and `tailscale serve` is the one way in. `tailscale serve`
+adds a `Tailscale-User-Login` header to tailnet requests; the pairing page
+requires it, so only your tailnet identity can mint a code.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import html
+import json
+import os
+import re
+import secrets
+import sqlite3
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+PORT = int(os.environ.get("WL_PORT", "8530"))
+BIND = os.environ.get("WL_BIND", "127.0.0.1")
+DB_PATH = os.environ.get("WL_DB", "weightlog.db")
+# Comma-separated Host header allowlist (blocks DNS rebinding). Empty = allow any.
+HOSTS = {h.strip() for h in os.environ.get("WL_HOSTS", "").split(",") if h.strip()}
+# Local dev and tests have no tailscale in front; this lets them mint codes.
+TRUST_NO_TAILSCALE = os.environ.get("WL_TRUST_LOCAL") == "1"
+
+PAIR_TTL_S = 300
+PAIR_MAX_TRIES = 5
+MAX_BODY = 1 << 20
+KG_MIN, KG_MAX = 20.0, 400.0
+
+_lock = threading.Lock()
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS entries (
+    id TEXT PRIMARY KEY,
+    kg REAL NOT NULL,
+    date TEXT NOT NULL,          -- ISO 8601 UTC, ms precision
+    updated_at TEXT NOT NULL,    -- ISO 8601 UTC, ms precision; newest wins
+    deleted_at TEXT,             -- tombstone
+    source TEXT NOT NULL,        -- 'app' or an import tag such as 'vitals'
+    seq INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS entries_seq ON entries(seq);
+CREATE TABLE IF NOT EXISTS devices (
+    token_hash TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    last_seen TEXT
+);
+CREATE TABLE IF NOT EXISTS pair_codes (
+    code_hash TEXT PRIMARY KEY,
+    expires_at REAL NOT NULL,
+    tries INTEGER NOT NULL DEFAULT 0
+);
+"""
+
+
+# ---------- storage ----------
+
+def connect(path: str = DB_PATH) -> sqlite3.Connection:
+    db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA journal_mode=WAL")
+    db.executescript(SCHEMA)
+    return db
+
+
+def now_iso() -> str:
+    return iso(datetime.now(timezone.utc))
+
+
+def iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
+
+
+def parse_iso(value: str) -> str:
+    """Normalize any ISO 8601 timestamp to UTC with ms, so strings compare in time order."""
+    dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        raise ValueError(f"timestamp without a time zone: {value}")
+    return iso(dt)
+
+
+def sha(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def next_seq(db: sqlite3.Connection) -> int:
+    return (db.execute("SELECT COALESCE(MAX(seq), 0) FROM entries").fetchone()[0]) + 1
+
+
+def upsert(db: sqlite3.Connection, e: dict, source: str = "app") -> bool:
+    """Apply one entry if it is newer than what the server holds. Returns True if written."""
+    row = db.execute("SELECT updated_at FROM entries WHERE id = ?", (e["id"],)).fetchone()
+    if row and row["updated_at"] >= e["updatedAt"]:
+        return False
+    db.execute(
+        """INSERT INTO entries (id, kg, date, updated_at, deleted_at, source, seq)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET kg=excluded.kg, date=excluded.date,
+             updated_at=excluded.updated_at, deleted_at=excluded.deleted_at, seq=excluded.seq""",
+        (e["id"], e["kg"], e["date"], e["updatedAt"], e.get("deletedAt"), source, next_seq(db)),
+    )
+    return True
+
+
+def validate_entry(raw: dict) -> dict:
+    entry_id = str(uuid.UUID(str(raw["id"]))).upper()  # Swift's UUID.uuidString is upper case
+    kg = float(raw["kg"])
+    if not KG_MIN <= kg <= KG_MAX:
+        raise ValueError(f"kg out of range: {kg}")
+    deleted = raw.get("deletedAt")
+    return {
+        "id": entry_id,
+        "kg": round(kg, 2),
+        "date": parse_iso(raw["date"]),
+        "updatedAt": parse_iso(raw["updatedAt"]),
+        "deletedAt": parse_iso(deleted) if deleted else None,
+    }
+
+
+def row_to_json(r: sqlite3.Row) -> dict:
+    return {
+        "id": r["id"], "kg": r["kg"], "date": r["date"], "updatedAt": r["updated_at"],
+        "deletedAt": r["deleted_at"], "source": r["source"], "seq": r["seq"],
+    }
+
+
+def sync(db: sqlite3.Connection, since: int, changes: list[dict]) -> dict:
+    with _lock:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            applied = sum(upsert(db, validate_entry(c)) for c in changes)
+            db.execute("COMMIT")
+        except Exception:
+            db.execute("ROLLBACK")
+            raise
+        rows = db.execute("SELECT * FROM entries WHERE seq > ? ORDER BY seq", (since,)).fetchall()
+        cursor = db.execute("SELECT COALESCE(MAX(seq), 0) FROM entries").fetchone()[0]
+    return {"cursor": cursor, "applied": applied, "changes": [row_to_json(r) for r in rows]}
+
+
+def create_pair_code(db: sqlite3.Connection) -> str:
+    # 8 characters from an alphabet without look-alikes; shown as XXXX-XXXX.
+    alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+    code = "".join(secrets.choice(alphabet) for _ in range(8))
+    with _lock:
+        db.execute("DELETE FROM pair_codes WHERE expires_at < ?", (time.time(),))
+        db.execute("INSERT INTO pair_codes (code_hash, expires_at) VALUES (?, ?)",
+                   (sha(code), time.time() + PAIR_TTL_S))
+    return f"{code[:4]}-{code[4:]}"
+
+
+def redeem_pair_code(db: sqlite3.Connection, code: str, name: str) -> str | None:
+    code = re.sub(r"[^A-Z0-9]", "", code.upper())
+    with _lock:
+        live = db.execute("SELECT code_hash, tries FROM pair_codes WHERE expires_at >= ?",
+                          (time.time(),)).fetchall()
+        match = next((r for r in live if secrets.compare_digest(r["code_hash"], sha(code))), None)
+        if not match:
+            # A wrong guess spends one try on every live code, so guessing burns them out.
+            db.execute("UPDATE pair_codes SET tries = tries + 1")
+            db.execute("DELETE FROM pair_codes WHERE tries >= ?", (PAIR_MAX_TRIES,))
+            return None
+        db.execute("DELETE FROM pair_codes WHERE code_hash = ?", (match["code_hash"],))
+        token = secrets.token_urlsafe(32)
+        db.execute("INSERT INTO devices (token_hash, name, created_at) VALUES (?, ?, ?)",
+                   (sha(token), name[:60] or "device", now_iso()))
+    return token
+
+
+def device_for(db: sqlite3.Connection, token: str) -> sqlite3.Row | None:
+    row = db.execute("SELECT * FROM devices WHERE token_hash = ?", (sha(token),)).fetchone()
+    if row:
+        db.execute("UPDATE devices SET last_seen = ? WHERE token_hash = ?", (now_iso(), row["token_hash"]))
+    return row
+
+
+# ---------- HTTP ----------
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "weightlog/1"
+    db: sqlite3.Connection  # set in main()
+
+    def log_message(self, fmt, *args):  # never log query strings
+        print(f"{self.address_string()} {self.command} {self.path.split('?')[0]} {args[1] if len(args) > 1 else ''}",
+              flush=True)
+
+    # -- helpers
+    def send_json(self, status: int, body: dict) -> None:
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def send_html(self, status: int, body: str) -> None:
+        data = body.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def read_json(self) -> dict:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > MAX_BODY:
+            raise ValueError("body too large")
+        return json.loads(self.rfile.read(length) or b"{}")
+
+    def host_ok(self) -> bool:
+        if not HOSTS or self.headers.get("Host", "") in HOSTS:
+            return True
+        self.send_json(421, {"error": "unexpected Host"})
+        return False
+
+    def tailnet_user(self) -> str | None:
+        user = self.headers.get("Tailscale-User-Login")
+        return user or ("local" if TRUST_NO_TAILSCALE else None)
+
+    def device(self) -> sqlite3.Row | None:
+        auth = self.headers.get("Authorization", "")
+        if auth.startswith("Bearer "):
+            dev = device_for(self.db, auth[7:].strip())
+            if dev:
+                return dev
+        self.send_json(401, {"error": "not paired"})
+        return None
+
+    # -- routes
+    def do_GET(self):
+        if not self.host_ok():
+            return
+        path = self.path.split("?")[0]
+        if path == "/api/ping":
+            return self.send_json(200, {"ok": True, "app": "weightlog"})
+        if path == "/api/entries":
+            if not self.device():
+                return
+            rows = self.db.execute("SELECT * FROM entries WHERE deleted_at IS NULL ORDER BY date").fetchall()
+            return self.send_json(200, {"entries": [row_to_json(r) for r in rows]})
+        if path == "/":
+            return self.page()
+        self.send_json(404, {"error": "not found"})
+
+    def do_POST(self):
+        if not self.host_ok():
+            return
+        path = self.path.split("?")[0]
+        try:
+            if path == "/api/pair/redeem":
+                body = self.read_json()
+                token = redeem_pair_code(self.db, str(body.get("code", "")), str(body.get("name", "")))
+                if not token:
+                    return self.send_json(403, {"error": "code is wrong or expired"})
+                return self.send_json(200, {"token": token})
+            if path == "/api/sync":
+                if not self.device():
+                    return
+                body = self.read_json()
+                return self.send_json(200, sync(self.db, int(body.get("since", 0)), list(body.get("changes", []))))
+            if path == "/pair":
+                # Form post from the page below. Only a tailnet identity may mint a code.
+                if not self.tailnet_user():
+                    return self.send_html(403, "<p>Open this page through the tailnet address.</p>")
+                return self.page(code=create_pair_code(self.db))
+            if path == "/devices/revoke":
+                if not self.tailnet_user():
+                    return self.send_html(403, "<p>Open this page through the tailnet address.</p>")
+                length = int(self.headers.get("Content-Length") or 0)
+                form = dict(p.split("=", 1) for p in self.rfile.read(length).decode().split("&") if "=" in p)
+                with _lock:
+                    self.db.execute("DELETE FROM devices WHERE token_hash = ?", (form.get("h", ""),))
+                return self.page()
+        except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+            return self.send_json(400, {"error": str(exc)})
+        self.send_json(404, {"error": "not found"})
+
+    def page(self, code: str | None = None) -> None:
+        user = self.tailnet_user()
+        if not user:
+            return self.send_html(403, "<p>Open this page through the tailnet address.</p>")
+        db = self.db
+        live = db.execute("SELECT * FROM entries WHERE deleted_at IS NULL ORDER BY date DESC").fetchall()
+        devices = db.execute("SELECT * FROM devices ORDER BY created_at").fetchall()
+        esc = html.escape
+        code_html = (
+            f'<p class="code">{esc(code)}</p><p>Type this code in Weight Log → Settings → Server. '
+            f"It works once, for 5 minutes.</p>" if code else
+            '<form method="post" action="/pair"><button>Pair a device</button></form>'
+        )
+        dev_rows = "".join(
+            f"<tr><td>{esc(d['name'])}</td><td>{esc(d['created_at'][:16])}</td>"
+            f"<td>{esc((d['last_seen'] or '–')[:16])}</td><td><form method='post' action='/devices/revoke'>"
+            f"<input type='hidden' name='h' value='{esc(d['token_hash'])}'><button>Revoke</button></form></td></tr>"
+            for d in devices
+        ) or "<tr><td colspan=4>No devices yet.</td></tr>"
+        entry_rows = "".join(
+            f"<tr><td>{esc(r['date'][:16].replace('T', ' '))} UTC</td><td>{r['kg']:.1f}</td><td>{esc(r['source'])}</td></tr>"
+            for r in live[:60]
+        )
+        self.send_html(200, f"""<!doctype html><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Weight Log server</title>
+<style>body{{font:15px -apple-system,system-ui,sans-serif;max-width:640px;margin:2em auto;padding:0 1em}}
+table{{border-collapse:collapse;width:100%}}td,th{{text-align:left;padding:4px 6px;border-bottom:1px solid #ddd}}
+.code{{font:700 2.2em ui-monospace,monospace;letter-spacing:.1em}}button{{font-size:1em;padding:.4em .9em}}</style>
+<h1>Weight Log server</h1><p>Signed in through the tailnet as {esc(user)}. {len(live)} entries.</p>
+<h2>Pair</h2>{code_html}
+<h2>Devices</h2><table><tr><th>Name</th><th>Paired</th><th>Last sync</th><th></th></tr>{dev_rows}</table>
+<h2>Latest entries</h2><table><tr><th>Date</th><th>kg</th><th>Source</th></tr>{entry_rows}</table>""")
+
+
+def main() -> None:
+    Handler.db = connect()
+    httpd = HTTPServer((BIND, PORT), Handler)
+    print(f"weightlog listening on {BIND}:{PORT}, db {DB_PATH}", flush=True)
+    httpd.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

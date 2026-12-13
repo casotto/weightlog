@@ -4,6 +4,7 @@ import SwiftUI
 @main
 struct WeightLogApp: App {
     @State private var health = HealthKitBridge()
+    @State private var sync: ServerSync
     private let container: ModelContainer
 
     init() {
@@ -11,7 +12,9 @@ struct WeightLogApp: App {
         let reset = ProcessInfo.processInfo.arguments.contains("-uiTestReset")
         if reset, let domain = Bundle.main.bundleIdentifier {
             UserDefaults.standard.removePersistentDomain(forName: domain)
+            Keychain.delete("server.token")
         }
+        _sync = State(initialValue: ServerSync())
         do {
             container = try ModelContainer(
                 for: WeightEntry.self,
@@ -26,6 +29,7 @@ struct WeightLogApp: App {
         WindowGroup {
             WeightLogView()
                 .environment(health)
+                .environment(sync)
         }
         .modelContainer(container)
     }

@@ -7,6 +7,7 @@ struct HistoryView: View {
     @Environment(\.modelContext) private var context
     @Environment(\.dismiss) private var dismiss
     @Environment(HealthKitBridge.self) private var health
+    @Environment(ServerSync.self) private var sync
 
     @Query(filter: #Predicate<WeightEntry> { $0.deletedAt == nil },
            sort: \WeightEntry.date, order: .reverse)
@@ -52,8 +53,10 @@ struct HistoryView: View {
             entry.updatedAt = .now
             let id = entry.id
             Task { await health.delete(id: id) }
+            entry.inHealth = false
         }
         try? context.save()
+        Task { await sync.sync(context: context, health: health) }
     }
 }
 
@@ -63,11 +66,15 @@ struct SettingsView: View {
     @Binding var goalKg: Double
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.modelContext) private var context
     @Environment(HealthKitBridge.self) private var health
+    @Environment(ServerSync.self) private var sync
+    @State private var pairCode = ""
 
     var body: some View {
         NavigationStack {
             Form {
+                serverSection
                 Section("Profile") {
                     LabeledContent("Height (cm)") {
                         TextField("Not set", value: optional($heightCm), format: .number.precision(.fractionLength(0)))
@@ -106,6 +113,62 @@ struct SettingsView: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
             }
+        }
+    }
+
+    @ViewBuilder private var serverSection: some View {
+        @Bindable var sync = sync
+        Section {
+            if sync.isPaired {
+                LabeledContent("Server", value: sync.serverURL)
+                LabeledContent("Status", value: syncStatusText)
+                if let last = sync.lastSync {
+                    LabeledContent("Last sync", value: last.formatted(date: .abbreviated, time: .shortened))
+                }
+                if let summary = sync.lastSummary {
+                    Text(summary).font(.caption).foregroundStyle(.secondary)
+                }
+                Button("Sync now") { Task { await sync.sync(context: context, health: health) } }
+                    .disabled(sync.state == .syncing)
+                Button("Disconnect", role: .destructive) { sync.disconnect() }
+            } else {
+                TextField("Server address", text: $sync.serverURL)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .accessibilityIdentifier("serverURL")
+                TextField("Pairing code", text: $pairCode)
+                    .textInputAutocapitalization(.characters)
+                    .autocorrectionDisabled()
+                    .accessibilityIdentifier("pairCode")
+                Button("Pair") {
+                    Task {
+                        if await sync.pair(code: pairCode) {
+                            pairCode = ""
+                            await sync.sync(context: context, health: health)
+                        }
+                    }
+                }
+                .disabled(pairCode.count < 8 || sync.state == .syncing)
+                if case .failed(let message) = sync.state {
+                    Text(message).font(.caption).foregroundStyle(.red)
+                }
+            }
+        } header: {
+            Text("Server")
+        } footer: {
+            if !sync.isPaired {
+                Text("Open the server address in a browser on your tailnet, tap Pair a device, and type the code here.")
+            }
+        }
+    }
+
+    private var syncStatusText: String {
+        switch sync.state {
+        case .notPaired: "Not paired"
+        case .idle: "In sync"
+        case .syncing: "Syncing…"
+        case .failed(let message): message
         }
     }
 

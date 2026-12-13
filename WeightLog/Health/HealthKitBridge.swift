@@ -87,6 +87,26 @@ final class HealthKitBridge {
         }
     }
 
+    /// True if Health already holds a weight within 0.05 kg on the same calendar day,
+    /// written by anything other than this entry. Used to avoid duplicating history
+    /// that another app (or an earlier install) already put there.
+    func hasSample(sameDayAs date: Date, kg: Double, excluding id: UUID) async -> Bool {
+        let day = Calendar.current.dateInterval(of: .day, for: date)
+            ?? DateInterval(start: date.addingTimeInterval(-43_200), duration: 86_400)
+        let query = HKSampleQueryDescriptor(
+            predicates: [.quantitySample(
+                type: bodyMass,
+                predicate: HKQuery.predicateForSamples(withStart: day.start, end: day.end)
+            )],
+            sortDescriptors: []
+        )
+        guard let samples = try? await query.result(for: store) else { return false }
+        return samples.contains { sample in
+            sample.metadata?[HKMetadataKeySyncIdentifier] as? String != id.uuidString
+                && abs(sample.quantity.doubleValue(for: .gramUnit(with: .kilo)) - kg) < 0.05
+        }
+    }
+
     /// Most recent weight in Health from any source, in kg.
     func latestKg() async -> Double? {
         await refreshStatus()
