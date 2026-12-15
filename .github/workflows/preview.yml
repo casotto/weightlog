@@ -1,0 +1,92 @@
+name: Preview
+
+# Runs what Tools/dev.sh, Tools/walkthrough.sh and Tools/sync-e2e.sh do on the Mac,
+# on a GitHub macOS runner, and uploads the screenshots and logs as an artifact.
+# Lets an agent without a Mac (paseo on the tower) see the app:
+#   git push origin HEAD:preview/<name>
+#   gh run watch $(gh run list -w Preview -L1 --json databaseId -q '.[0].databaseId')
+#   gh run download <run id> -n preview-screens -D /tmp/preview
+# Runs on push to preview/** branches (workflow_dispatch only works once this file is on main).
+on:
+  push:
+    branches: ['preview/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: preview-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  preview:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tooling
+        run: |
+          brew install xcodegen
+          xcodebuild -version
+          xcrun simctl list runtimes
+          # Newest iPhone Pro the runner has (locally: iPhone 18 Pro).
+          DEVICE=$(xcrun simctl list devices available | grep -oE 'iPhone [0-9]+ Pro \(' | sed 's/ ($//' | sort -V | tail -1)
+          [ -n "$DEVICE" ] || DEVICE=$(xcrun simctl list devices available | grep -m1 -oE 'iPhone [^(]+' | sed 's/ *$//')
+          echo "Simulator: $DEVICE"
+          echo "DEVICE=$DEVICE" >> "$GITHUB_ENV"
+
+      - name: Server tests
+        run: python3 server/test_server.py
+
+      - name: Unit tests
+        run: |
+          xcodegen generate
+          set -o pipefail
+          xcodebuild test -scheme WeightLog -destination "platform=iOS Simulator,name=$DEVICE" \
+            -derivedDataPath build/dd -resultBundlePath build/results/unit.xcresult \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | grep -E "error:|Test Case|\*\* TEST"
+
+      # Boots the simulator, waits 3 minutes for the Health service, then walks the app.
+      - name: Walkthrough (screenshots)
+        id: walkthrough
+        continue-on-error: true
+        run: Tools/walkthrough.sh "$DEVICE"
+
+      - name: Sync end-to-end
+        id: sync
+        continue-on-error: true
+        run: Tools/sync-e2e.sh "$DEVICE"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Preview on $DEVICE"
+            xcodebuild -version | head -1
+            echo
+            echo "- walkthrough: ${{ steps.walkthrough.outcome }}"
+            echo "- sync e2e: ${{ steps.sync.outcome }}"
+            echo "- screenshots: $(find docs/screens build/sync-e2e -name '*.png' 2>/dev/null | wc -l | tr -d ' ')"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: preview-screens
+          path: |
+            docs/screens/**/*.png
+            build/sync-e2e/
+          if-no-files-found: warn
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: preview-results
+          path: build/results/
+          if-no-files-found: ignore
+
+      - name: Fail if a step failed
+        if: steps.walkthrough.outcome == 'failure' || steps.sync.outcome == 'failure'
+        run: exit 1
